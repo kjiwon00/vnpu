@@ -18,11 +18,8 @@
 
 #include "vnpu_drv.h"
 
-/* ------------------------------------------------------------------ */
-/* 하드웨어 제어                                                       */
-/* ------------------------------------------------------------------ */
 
-int vnpu_hw_check_id(struct vnpu_device *vdev)
+int vnpu_hw_check_id(struct vnpu_dev *vdev)
 {
 	u32 id = vnpu_rd32(vdev, NPU_REG_ID);
 
@@ -44,15 +41,7 @@ int vnpu_hw_check_id(struct vnpu_device *vdev)
 	return 0;
 }
 
-/*
- * (CSTS & mask) == val 이 될 때까지 polling한다.
- * timeout_ms 안에 안 되면 -ETIMEDOUT.
- * RDY=1을 기다리는 중에 CFS가 서면 기다려도 소용없으니 바로 -EIO.
- * RDY=0을 기다릴 때(disable)는 CFS가 서 있어도 리셋이 지워 주므로 계속 기다린다.
- *
- * 잠들 수 있다(usleep). 프로세스 문맥에서만 부른다.
- */
-int vnpu_hw_wait_csts(struct vnpu_device *vdev, u32 mask, u32 val,
+int vnpu_hw_wait_csts(struct vnpu_dev *vdev, u32 mask, u32 val,
 		      unsigned int timeout_ms)
 {
 	const bool fail_on_cfs = val & NPU_CSTS_RDY;
@@ -77,23 +66,14 @@ int vnpu_hw_wait_csts(struct vnpu_device *vdev, u32 mask, u32 val,
 	return 0;
 }
 
-/*
- * 컨트롤러 리셋: EN=0을 쓰고 RDY=0을 기다린다.
- * 이 함수가 성공한 뒤에만 큐와 버퍼 메모리를 해제할 수 있다 (DESIGN.md 원칙 2).
- */
-int vnpu_hw_disable(struct vnpu_device *vdev)
+int vnpu_hw_disable(struct vnpu_dev *vdev)
 {
 	vnpu_wr32(vdev, NPU_REG_CTRL, 0);
 
 	return vnpu_hw_wait_csts(vdev, NPU_CSTS_RDY, 0, VNPU_CSTS_TIMEOUT_MS);
 }
 
-/*
- * 컨트롤러 시작: EN=1을 쓰고 RDY=1 또는 CFS=1을 기다린다.
- * 그 전에 AQA/ASQ/ACQ가 써져 있어야 한다. 아니면 장치는 CFS를 세운다.
- * (admin 큐는 다음 단계에서 vnpu_queue.c가 준비한다)
- */
-int vnpu_hw_enable(struct vnpu_device *vdev)
+int vnpu_hw_enable(struct vnpu_dev *vdev)
 {
 	vnpu_wr32(vdev, NPU_REG_CTRL, NPU_CTRL_EN);
 
@@ -101,11 +81,6 @@ int vnpu_hw_enable(struct vnpu_device *vdev)
 				 VNPU_CSTS_TIMEOUT_MS);
 }
 
-/* ------------------------------------------------------------------ */
-/* DRM                                                                 */
-/* ------------------------------------------------------------------ */
-
-/* DRM_IOCTL_NPU_* 는 단계 2(GET_PARAM)부터 uapi 헤더를 만들고 여기 추가한다 */
 
 DEFINE_DRM_ACCEL_FOPS(vnpu_fops);
 
@@ -118,35 +93,10 @@ static const struct drm_driver vnpu_drm_driver = {
 	.minor			= 1,
 };
 
-/* ------------------------------------------------------------------ */
-/* PCI                                                                 */
-/* ------------------------------------------------------------------ */
 
-/*
- * DESIGN.md 4.4 probe 순서 중 이번 단계 범위:
- *   - vnpu_device 할당 (devm_drm_dev_alloc)
- *   - PCI enable, bus master, DMA 마스크
- *   - BAR0 매핑, BAR2 위치/크기 기록
- *   - ID/VERSION 확인, CAP 읽기
- *   - EN=0 → RDY=0 확인
- *   - drm_dev_register → /dev/accel/accel0
- * 다음 단계: MSI-X 벡터, admin 큐, EN=1, 펌웨어 로딩, job 큐 생성
- */
-static int vnpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+static int vnpu_pci_init(struct vnpu_dev *vdev, struct pci_dev *pdev)
 {
-	struct vnpu_device *vdev;
 	int ret;
-
-	vdev = devm_drm_dev_alloc(&pdev->dev, &vnpu_drm_driver,
-								struct vnpu_device, drm);
-	if (IS_ERR(vdev))
-		return PTR_ERR(vdev);
-	pci_set_drvdata(pdev, vdev);
-
-	ret = pcim_enable_device(pdev);
-	if (ret)
-		return ret;
-	pci_set_master(pdev);
 
 	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(64));
 	if (ret)
@@ -159,14 +109,94 @@ static int vnpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	vdev->devmem_size = pci_resource_len(pdev, NPU_BAR_DEVMEM);
 
 	ret = vnpu_hw_check_id(vdev);
-	if (ret) 
-		return ret;
-	ret = vnpu_hw_disable(vdev);
 	if (ret)
 		return ret;
-	// ret = vnpu_hw_enable(vdev);
-	// if (ret)
-	// 	return ret;
+
+	return vnpu_hw_disable(vdev);
+}
+
+/* devres action: 이 action보다 먼저 등록된 자원(ring 메모리, IRQ)이 풀리기 전에 EN=0 */
+static void vnpu_hw_disable_action(void *data)
+{
+	vnpu_hw_disable(data);
+}
+
+/*
+ * 장치를 쓸 수 있는 상태로 만든다 (DESIGN.md 4.4 probe 1~4번 + admin 확인).
+ * 펌웨어 로딩(5번)과 job 큐 생성(6번)은 vnpu_fw.c를 만들면서 이 뒤에 붙인다.
+ *
+ * 실패 처리: 자원이 모두 devm/pcim/drmm이라 되돌릴 것은 하나뿐이다. EN=1 뒤에 실패하면
+ * 장치가 켜진 채로 ring 메모리가 풀려, 장치가 해제된 메모리에 DMA할 수 있다.
+ * 그래서 EN=1 직전에 "EN=0" devres action을 등록한다. devres는 역순으로 풀리므로
+ * 이 action이 IRQ와 ring 메모리보다 먼저 실행된다 (probe 실패, remove 둘 다).
+ */
+static int vnpu_dev_init(struct vnpu_dev *vdev, struct pci_dev *pdev)
+{
+	u64 devmem_size;
+	int ret;
+
+	ret = vnpu_pci_init(vdev, pdev);	/* 여기서 EN=0, CAP 읽기까지 끝난다 */
+	if (ret)
+		return ret;
+
+	ret = vnpu_irq_init(vdev);		/* CAP.NQ와 받은 벡터 수로 max_qid를 정한다 */
+	if (ret)
+		return ret;
+
+	vdev->queues = devm_kcalloc(&pdev->dev, vdev->max_qid + 1,
+				    sizeof(*vdev->queues), GFP_KERNEL);
+	if (!vdev->queues)
+		return -ENOMEM;
+
+	ret = vnpu_admin_alloc(vdev);		/* admin ring, IRQ 벡터 0 */
+	if (ret)
+		return ret;
+	vnpu_admin_setup(vdev);			/* AQA/ASQ/ACQ. EN=0이어야 한다 */
+
+	ret = devm_add_action_or_reset(&pdev->dev, vnpu_hw_disable_action, vdev);
+	if (ret)
+		return ret;
+
+	ret = vnpu_hw_enable(vdev);		/* EN=1 → RDY=1 (CFS면 -EIO) */
+	if (ret)
+		return ret;
+
+	/* admin 경로(SQ → 장치 → CQ → MSI-X → complete) 확인. 펌웨어 없이도 받는 명령이다 */
+	ret = vnpu_admin_get_param(vdev, NPU_PARAM_DEVMEM_SIZE, &devmem_size);
+	if (ret)
+		return ret;
+	if (devmem_size != vdev->devmem_size) {
+		drm_err(&vdev->drm, "device memory %llu bytes, but BAR2 is %llu\n",
+			devmem_size, (u64)vdev->devmem_size);
+		return -ENODEV;
+	}
+
+	drm_info(&vdev->drm, "v%u.%u, %u job queue(s), %llu MiB device memory\n",
+		 NPU_VERSION_MAJOR(vdev->version), vdev->version & 0xffff,
+		 vdev->max_qid, devmem_size >> 20);
+	return 0;
+}
+
+
+static int vnpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+{
+	struct vnpu_dev *vdev;
+	int ret;
+
+	vdev = devm_drm_dev_alloc(&pdev->dev, &vnpu_drm_driver,
+								struct vnpu_dev, drm);
+	if (IS_ERR(vdev))
+		return PTR_ERR(vdev);
+	pci_set_drvdata(pdev, vdev);
+
+	ret = pcim_enable_device(pdev);
+	if (ret)
+		return ret;
+	pci_set_master(pdev);
+
+	ret = vnpu_dev_init(vdev, pdev);
+	if (ret)
+		return ret;
 
 	ret = drm_dev_register(&vdev->drm, 0);
 	if (ret) {
@@ -186,7 +216,7 @@ static int vnpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 static void vnpu_remove(struct pci_dev *pdev)
 {
 	/* TODO */
-	struct vnpu_device *vdev = pci_get_drvdata(pdev);
+	struct vnpu_dev *vdev = pci_get_drvdata(pdev);
 
 	drm_dev_unplug(&vdev->drm);   /* 새 ioctl 차단 + 사용자 공간에서 장치 숨김 */
 	vnpu_hw_disable(vdev);        /* RDY=0 → 장치가 DMA 멈춤 */
