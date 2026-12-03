@@ -184,3 +184,23 @@ int vnpu_admin_get_param(struct vnpu_dev *vdev, u32 param, u64 *val)
 	*val = (u64)le32_to_cpu(cqe.dw1) << 32 | le32_to_cpu(cqe.result);
 	return 0;
 }
+
+int vnpu_admin_fw_load(struct vnpu_dev *vdev, dma_addr_t addr, u32 size,
+		       u32 *version)
+{
+	struct npu_sqe sqe = {
+		.opcode = NPU_ADMIN_OP_FW_LOAD,
+		.cdw[0] = cpu_to_le32(lower_32_bits(addr)),
+		.cdw[1] = cpu_to_le32(upper_32_bits(addr)),
+		.cdw[2] = cpu_to_le32(size),
+	};
+	struct npu_cqe cqe;
+	int ret;
+
+	ret = vnpu_admin_cmd(vdev, &sqe, &cqe);
+	if (ret)
+		return ret;
+
+	*version = le32_to_cpu(cqe.result);
+	return 0;
+}

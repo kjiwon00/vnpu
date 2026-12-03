@@ -115,20 +115,21 @@ static int vnpu_pci_init(struct vnpu_dev *vdev, struct pci_dev *pdev)
 	return vnpu_hw_disable(vdev);
 }
 
-/* devres action: 이 action보다 먼저 등록된 자원(ring 메모리, IRQ)이 풀리기 전에 EN=0 */
+/* devres action: 이 action보다 먼저 등록된 자원(ring 메모리, IRQ, 펌웨어 버퍼)이 풀리기 전에 EN=0 */
 static void vnpu_hw_disable_action(void *data)
 {
 	vnpu_hw_disable(data);
 }
 
 /*
- * 장치를 쓸 수 있는 상태로 만든다 (DESIGN.md 4.4 probe 1~4번 + admin 확인).
- * 펌웨어 로딩(5번)과 job 큐 생성(6번)은 vnpu_fw.c를 만들면서 이 뒤에 붙인다.
+ * 장치를 쓸 수 있는 상태로 만든다 (DESIGN.md 4.4 probe 1~5번 + admin 확인).
+ * job 큐 생성(6번)은 job 큐를 만들면서 이 뒤에 붙인다.
  *
  * 실패 처리: 자원이 모두 devm/pcim/drmm이라 되돌릴 것은 하나뿐이다. EN=1 뒤에 실패하면
  * 장치가 켜진 채로 ring 메모리가 풀려, 장치가 해제된 메모리에 DMA할 수 있다.
  * 그래서 EN=1 직전에 "EN=0" devres action을 등록한다. devres는 역순으로 풀리므로
  * 이 action이 IRQ와 ring 메모리보다 먼저 실행된다 (probe 실패, remove 둘 다).
+ * 펌웨어 DMA 버퍼도 같은 이유로 action 등록 전에 할당한다 (vnpu_fw_init).
  */
 static int vnpu_dev_init(struct vnpu_dev *vdev, struct pci_dev *pdev)
 {
@@ -153,6 +154,10 @@ static int vnpu_dev_init(struct vnpu_dev *vdev, struct pci_dev *pdev)
 		return ret;
 	vnpu_admin_setup(vdev);			/* AQA/ASQ/ACQ. EN=0이어야 한다 */
 
+	ret = vnpu_fw_init(vdev);		/* 파일 → DMA 버퍼. 장치에는 아직 안 보낸다 */
+	if (ret)
+		return ret;
+
 	ret = devm_add_action_or_reset(&pdev->dev, vnpu_hw_disable_action, vdev);
 	if (ret)
 		return ret;
@@ -171,8 +176,13 @@ static int vnpu_dev_init(struct vnpu_dev *vdev, struct pci_dev *pdev)
 		return -ENODEV;
 	}
 
-	drm_info(&vdev->drm, "v%u.%u, %u job queue(s), %llu MiB device memory\n",
+	ret = vnpu_fw_boot(vdev);		/* FW_LOAD → FW_STS=READY */
+	if (ret)
+		return ret;
+
+	drm_info(&vdev->drm, "v%u.%u, firmware %s v%u.%u, %u job queue(s), %llu MiB device memory\n",
 		 NPU_VERSION_MAJOR(vdev->version), vdev->version & 0xffff,
+		 vdev->fw.name, vdev->fw.version >> 16, vdev->fw.version & 0xffff,
 		 vdev->max_qid, devmem_size >> 20);
 	return 0;
 }

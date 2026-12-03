@@ -26,6 +26,15 @@ struct vnpu_admin {
         struct npu_cqe cqe;             /* complete 콜백이 복사해 둔 CQE */
 };
 
+/* 펌웨어 이미지와 상태 (vnpu_fw.c) */
+struct vnpu_fw {
+	const char *name;	/* 읽은 파일 이름 (로그, debugfs용) */
+	void *buf;		/* 이미지 사본. 장치가 FW_LOAD 때 DMA로 읽는다 */
+	dma_addr_t dma_addr;
+	size_t size;
+	u32 version;		/* FW_LOAD의 CQE result. major << 16 | minor */
+};
+
 struct vnpu_dev;
 
 /*
@@ -74,6 +83,7 @@ struct vnpu_dev {
 	u32 version;			/* NPU_REG_VERSION */
 	u32 cap;			/* NPU_REG_CAP */
 
+	struct vnpu_fw fw;		/* 펌웨어 이미지와 상태 (vnpu_fw.c) */
 	struct vnpu_admin vadmin;	/* admin 명령 대기 상태 (vnpu_admin.c) */
 	/* queues[0] = admin, queues[1..max_qid] = job 큐. 개수는 CAP.NQ로 정한다 */
 	struct vnpu_queue *queues;
@@ -120,5 +130,11 @@ void vnpu_admin_setup(struct vnpu_dev *vdev);		/* EN=0 상태에서, EN=1 직전
 int vnpu_admin_cmd(struct vnpu_dev *vdev, struct npu_sqe *sqe,
 		   struct npu_cqe *cqe_out);
 int vnpu_admin_get_param(struct vnpu_dev *vdev, u32 param, u64 *val);
+int vnpu_admin_fw_load(struct vnpu_dev *vdev, dma_addr_t addr, u32 size,
+		       u32 *version);
+
+/* ---- 펌웨어 (vnpu_fw.c). 프로세스 문맥에서만 ---- */
+int vnpu_fw_init(struct vnpu_dev *vdev);		/* probe에서 한 번, EN=1 전 */
+int vnpu_fw_boot(struct vnpu_dev *vdev);		/* RDY=1 뒤, probe와 복구마다 */
 
 #endif /* VNPU_DRV_H */

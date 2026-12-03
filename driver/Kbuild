@@ -4,4 +4,4 @@
 # (단계 2: vnpu_ring.o, vnpu_admin.o, vnpu_fw.o / 단계 3: vnpu_gem.o / 단계 4: vnpu_job.o)
 
 obj-m := vnpu.o
-vnpu-y := vnpu_drv.o vnpu_ring.o vnpu_admin.o
+vnpu-y := vnpu_drv.o vnpu_ring.o vnpu_admin.o vnpu_fw.o

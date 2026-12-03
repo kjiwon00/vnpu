@@ -43,6 +43,7 @@ int vnpu_ring_alloc(struct vnpu_dev *vdev, struct vnpu_queue *q, u16 qid,
 	q->qid = qid;
 	q->q_depth = depth;
 	q->db = vdev->regs + NPU_DB_OFFSET(qid);
+	q->cq_phase = 1;
 	spin_lock_init(&q->sq_lock);
 
 	q->sqes = dmam_alloc_coherent(dev, SQ_SIZE(q), &q->sq_dma_addr,
