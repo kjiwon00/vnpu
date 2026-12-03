@@ -27,10 +27,18 @@ QEMU에 PCIe NPU 장치를 직접 설계·구현하고, 그 장치를 위한 Lin
 | 6 | job timeout → 리셋 복구, 장애 주입 테스트, unbind 안전성 (KASAN/lockdep) | 예정 |
 | 7 | 자동 회귀 테스트, debugfs/tracepoint | 예정 |
 
-**2단계에서 지금 되는 것:** PCI probe(`devm_drm_dev_alloc`, `pcim_*`), 64비트 DMA 마스크, BAR0 매핑과
-BAR2 위치 기록, ID/VERSION 확인, EN=0 → RDY=0 리셋 handshake(timeout 포함), `/dev/accel/accel0` 등록,
-remove 시 `drm_dev_unplug` → 컨트롤러 정지 순서.
-**다음:** MSI-X 벡터, admin SQ/CQ, EN=1, `request_firmware()` → FW_LOAD, `DRM_IOCTL_NPU_GET_PARAM`.
+**2단계에서 지금 되는 것:** probe가 DESIGN.md 4.4의 1~5번을 모두 거쳐 장치를 쓸 수 있는 상태로 만듭니다.
+
+- PCI probe(`devm_drm_dev_alloc`, `pcim_*`), 64비트 DMA 마스크, BAR0 매핑과 BAR2 위치 기록, ID/VERSION 확인
+- EN=0 → RDY=0 리셋 handshake(timeout 포함)
+- MSI-X 벡터(큐마다 하나), SQ/CQ ring(phase 비트로 완료 판별, CQE 여러 개를 IRQ 한 번에 처리)
+- admin 큐: AQA/ASQ/ACQ 설정 → EN=1 → RDY=1, cid로 완료를 짝짓는 admin 명령, 상태 코드 → errno
+- `GET_PARAM(DEVMEM_SIZE)`로 admin 경로(SQ → 장치 → CQ → MSI-X)를 확인하고 BAR2 크기와 비교
+- 펌웨어: `request_firmware()` → DMA 버퍼에 복사 → `FW_LOAD` → `FW_STS=READY` 확인
+- 실패와 remove 때 RDY=0을 확인한 뒤에만 ring과 펌웨어 버퍼를 해제(devres 순서로 보장),
+  `drm_dev_unplug` → 컨트롤러 정지, `/dev/accel/accel0` 등록
+
+**다음:** uapi 헤더와 `DRM_IOCTL_NPU_GET_PARAM`.
 
 ## 설계에서 신경 쓴 점
 
@@ -60,6 +68,9 @@ DESIGN.md                장치-드라이버 계약 (레지스터, 큐, job, 상
 driver/                  Linux 커널 모듈 (vnpu.ko)
   npu_hw.h               장치와 드라이버가 공유하는 계약 헤더 (원본)
   vnpu_drv.c / .h        PCI/DRM 등록, probe/remove, 컨트롤러 enable/disable
+  vnpu_ring.c            SQ/CQ ring: 할당, 제출, CQ 처리, MSI-X 핸들러 (admin/job 큐 공통)
+  vnpu_admin.c           MSI-X 벡터, admin 큐 설정, admin 명령(GET_PARAM, FW_LOAD)
+  vnpu_fw.c              펌웨어 로딩: request_firmware → DMA 버퍼 → FW_LOAD → READY 확인
 qemu/
   hw/npu/                QEMU 장치 모델
     ctrl.c               PCIe + FLR, BAR0 레지스터, BAR2 장치 메모리, BAR4 MSI-X, EN/RDY/CFS, 리셋
@@ -103,7 +114,7 @@ QEMU_BUILD=/path/to/qemu-src/build tests/npu_qtest.py
 
 ```sh
 make -C driver KDIR=/path/to/linux
-tools/mkfw.py npu_fw.bin                      # 펌웨어 이미지 (4단계부터 사용)
+tools/mkfw.py npu_fw.bin                      # 펌웨어 이미지. 드라이버가 probe에서 읽는다
 scripts/run.sh                                # 게스트 부팅. 레포가 /vnpu로 마운트된다
 ```
 
@@ -111,8 +122,13 @@ scripts/run.sh                                # 게스트 부팅. 레포가 /vnp
 
 ```sh
 insmod /vnpu/driver/vnpu.ko
+dmesg | grep vnpu                             # v1.0, firmware npu_fw.bin v1.0, 4 job queue(s), ...
 ls /dev/accel/                                # accel0
 ```
+
+펌웨어는 레포 최상위의 `npu_fw.bin`을 읽습니다. `run.sh`가 부팅 인자에 `firmware_class.path=/vnpu`를
+넣어 두므로 initramfs에 따로 넣지 않아도 됩니다. 다른 이미지로 실패 경로를 시험하려면
+`insmod vnpu.ko firmware=<레포 기준 경로>`를 씁니다.
 
 장치 이벤트는 `scripts/run.sh -trace 'npu_*'`, 드라이버가 잘못 쓴 레지스터는 `-d guest_errors`로 봅니다.
 
