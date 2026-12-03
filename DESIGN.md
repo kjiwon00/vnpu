@@ -409,6 +409,10 @@ CQE의 `status`는 `(코드 << 1) | phase`다.
   드라이버가 범위를 검증하고, DEVICE BO는 장치 메모리 오프셋으로, HOST BO는 SG 목록으로 바꿔
   job 버퍼를 만든다.
 - **BO_WAIT**는 BO의 `dma_resv`에 달린 fence를 기다린다. ivpu, ethosu, rocket과 같은 방식이다.
+- **GET_PARAM** (`include/uapi/drm/vnpu_accel.h`): `struct drm_npu_param { __u32 param; __u32 pad; __u64 value; }`.
+  param은 0 = DEVICE_VERSION, 1 = FW_VERSION, 2 = NUM_QUEUES(job 큐 수), 3 = DEVMEM_SIZE(바이트).
+  admin GET_PARAM과 번호가 다르다. 드라이버가 probe에서 알아 둔 값을 돌려주고 장치에 명령을 보내지 않는다.
+  모르는 param이나 `pad != 0`은 -EINVAL, 장치가 뽑힌 뒤에는 -ENODEV.
 - 그 밖에 DRM 코어 ioctl을 그대로 쓴다: `GEM_CLOSE`, 5단계부터 `SYNCOBJ_CREATE/WAIT/DESTROY`.
 
 ## 12. 아직 정하지 않은 것
@@ -417,6 +421,6 @@ CQE의 `status`는 `(코드 << 1) | phase`다.
 
 | 항목 | 단계 |
 |---|---|
-| uapi 구조체의 필드 배치 | 2 ~ 4 |
+| uapi 구조체의 필드 배치 (GET_PARAM은 11절에서 정함) | 3 ~ 4 |
 | job 실패(상태 코드, 실패한 명령 번호)를 사용자 공간에 돌려주는 방법 | 4 |
 | 어느 파일의 job을 어느 큐로 보낼지 | 4 |

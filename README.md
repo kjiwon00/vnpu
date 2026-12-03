@@ -20,14 +20,15 @@ QEMU에 PCIe NPU 장치를 직접 설계·구현하고, 그 장치를 위한 Lin
 |---|---|---|
 | 0 | 설계 문서: 레지스터 맵, 큐/job 형식, 상태 머신, ioctl 목록 ([DESIGN.md](DESIGN.md)) | 완료 |
 | 1 | QEMU 장치: PCIe + FLR, CTRL/CSTS, 장치 메모리 BAR, SQ/CQ, MSI-X, 펌웨어 검증, 연산 엔진, 장애 주입 | 완료 (qtest 59개 통과) |
-| 2 | 드라이버: accel 등록, 컨트롤러 리셋 handshake, admin 큐, 펌웨어 로딩, `GET_PARAM` | **진행 중** |
+| 2 | 드라이버: accel 등록, 컨트롤러 리셋 handshake, admin 큐, 펌웨어 로딩, `GET_PARAM` | 완료 |
 | 3 | GEM BO (호스트 shmem / 장치 메모리) + mmap | 예정 |
 | 4 | `drm_sched` 기반 job 제출, GEMM/ReLU/DMA, MNIST 데모 | 예정 |
 | 5 | `dma_fence` / `drm_syncobj` 비동기 제출, 벤치마크 | 예정 |
 | 6 | job timeout → 리셋 복구, 장애 주입 테스트, unbind 안전성 (KASAN/lockdep) | 예정 |
 | 7 | 자동 회귀 테스트, debugfs/tracepoint | 예정 |
 
-**2단계에서 지금 되는 것:** probe가 DESIGN.md 4.4의 1~5번을 모두 거쳐 장치를 쓸 수 있는 상태로 만듭니다.
+**2단계에서 된 것:** probe가 DESIGN.md 4.4의 1~5번을 모두 거쳐 장치를 쓸 수 있는 상태로 만들고,
+사용자 공간이 `GET_PARAM` ioctl로 장치 정보를 읽을 수 있습니다.
 
 - PCI probe(`devm_drm_dev_alloc`, `pcim_*`), 64비트 DMA 마스크, BAR0 매핑과 BAR2 위치 기록, ID/VERSION 확인
 - EN=0 → RDY=0 리셋 handshake(timeout 포함)
@@ -37,8 +38,10 @@ QEMU에 PCIe NPU 장치를 직접 설계·구현하고, 그 장치를 위한 Lin
 - 펌웨어: `request_firmware()` → DMA 버퍼에 복사 → `FW_LOAD` → `FW_STS=READY` 확인
 - 실패와 remove 때 RDY=0을 확인한 뒤에만 ring과 펌웨어 버퍼를 해제(devres 순서로 보장),
   `drm_dev_unplug` → 컨트롤러 정지, `/dev/accel/accel0` 등록
+- uapi 헤더(`include/uapi/drm/vnpu_accel.h`)와 `DRM_IOCTL_NPU_GET_PARAM`: 장치 버전, 펌웨어 버전,
+  job 큐 수, 장치 메모리 크기. probe에서 알아 둔 값을 돌려주고, 장치가 뽑힌 뒤에는 `-ENODEV`
 
-**다음:** uapi 헤더와 `DRM_IOCTL_NPU_GET_PARAM`.
+**다음 (3단계):** GEM BO(HOST: shmem, DEVICE: 장치 메모리 구역), `BO_CREATE` / `BO_INFO`, mmap.
 
 ## 설계에서 신경 쓴 점
 
@@ -80,6 +83,9 @@ qemu/
     npu_hw.h             → driver/npu_hw.h (symlink)
   0001-hw-npu-add-build-integration.patch   QEMU 빌드 시스템에 hw/npu 연결
 tests/npu_qtest.py       드라이버 없이 qtest 프로토콜로 장치 계약을 확인 (59개 항목)
+include/uapi/drm/
+  vnpu_accel.h           사용자 공간 인터페이스 (ioctl 번호와 구조체). 드라이버와 사용자 공간이 함께 쓴다
+tests/get_param.c        게스트에서 GET_PARAM ioctl 시험
 tools/mkfw.py            펌웨어 이미지 생성기
 scripts/run.sh           게스트 실행 스크립트
 ```
@@ -124,6 +130,13 @@ scripts/run.sh                                # 게스트 부팅. 레포가 /vnp
 insmod /vnpu/driver/vnpu.ko
 dmesg | grep vnpu                             # v1.0, firmware npu_fw.bin v1.0, 4 job queue(s), ...
 ls /dev/accel/                                # accel0
+/vnpu/tests/get_param                         # GET_PARAM 시험. PASSED가 나와야 한다
+```
+
+`tests/get_param`은 호스트에서 미리 빌드해 둡니다 (게스트에는 컴파일러가 없어서 정적 링크).
+
+```sh
+gcc -static -Wall -I include/uapi -o tests/get_param tests/get_param.c
 ```
 
 펌웨어는 레포 최상위의 `npu_fw.bin`을 읽습니다. `run.sh`가 부팅 인자에 `firmware_class.path=/vnpu`를

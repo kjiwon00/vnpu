@@ -13,3 +13,6 @@
 
 __pycache__/
 *.swp
+
+# 게스트용 시험 프로그램 (tests/*.c를 gcc -static으로 빌드)
+tests/get_param

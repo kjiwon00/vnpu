@@ -16,6 +16,8 @@
 #include <drm/drm_ioctl.h>
 #include <drm/drm_print.h>
 
+#include <drm/vnpu_accel.h>
+
 #include "vnpu_drv.h"
 
 
@@ -82,11 +84,64 @@ int vnpu_hw_enable(struct vnpu_dev *vdev)
 }
 
 
+/*
+ * DRM_IOCTL_NPU_GET_PARAM. 값은 모두 probe에서 알아 둔 것이라 장치에 명령을 보내지 않는다.
+ *
+ * drm_dev_enter/exit: remove가 drm_dev_unplug()를 부른 뒤에는 -ENODEV.
+ * 지금은 vdev 필드만 읽어 해제된 메모리를 볼 일은 없지만(vdev는 drmm 수명), 뽑힌 장치의
+ * 값을 돌려주지 않도록, 그리고 장치를 만지는 다음 ioctl들과 같은 모양이 되도록 둔다.
+ */
+static int vnpu_get_param_ioctl(struct drm_device *drm, void *data,
+				struct drm_file *file)
+{
+	struct vnpu_dev *vdev = to_vnpu(drm);
+	struct drm_npu_param *args = data;
+	int ret = 0;
+	int idx;
+
+	if (args->pad)
+		return -EINVAL;
+
+	if (!drm_dev_enter(drm, &idx))
+		return -ENODEV;
+
+	switch (args->param) {
+	case DRM_NPU_PARAM_DEVICE_VERSION:
+		args->value = vdev->version;
+		break;
+	case DRM_NPU_PARAM_FW_VERSION:
+		args->value = vdev->fw.version;
+		break;
+	case DRM_NPU_PARAM_NUM_QUEUES:
+		args->value = vdev->max_qid;
+		break;
+	case DRM_NPU_PARAM_DEVMEM_SIZE:
+		args->value = vdev->devmem_size;
+		break;
+	default:
+		ret = -EINVAL;
+		break;
+	}
+
+	drm_dev_exit(idx);
+	return ret;
+}
+
+/*
+ * DRM 코어가 사용자 구조체를 커널로 복사해 data로 넘기고, 돌아오면 다시 복사해 준다
+ * (DRM_IOWR). 그래서 핸들러는 copy_from_user/copy_to_user를 하지 않는다.
+ */
+static const struct drm_ioctl_desc vnpu_drm_ioctls[] = {
+	DRM_IOCTL_DEF_DRV(NPU_GET_PARAM, vnpu_get_param_ioctl, 0),
+};
+
 DEFINE_DRM_ACCEL_FOPS(vnpu_fops);
 
 static const struct drm_driver vnpu_drm_driver = {
 	.driver_features	= DRIVER_COMPUTE_ACCEL,	/* 단계 3: | DRIVER_GEM */
 	.fops			= &vnpu_fops,
+	.ioctls			= vnpu_drm_ioctls,
+	.num_ioctls		= ARRAY_SIZE(vnpu_drm_ioctls),
 	.name			= DRIVER_NAME,
 	.desc			= DRIVER_DESC,
 	.major			= 0,
