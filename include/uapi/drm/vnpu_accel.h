@@ -21,9 +21,15 @@ extern "C" {
 #endif
 
 #define DRM_NPU_GET_PARAM		0x00
+#define DRM_NPU_BO_CREATE		0x01
+#define DRM_NPU_BO_INFO			0x02
 
 #define DRM_IOCTL_NPU_GET_PARAM \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_NPU_GET_PARAM, struct drm_npu_param)
+#define DRM_IOCTL_NPU_BO_CREATE \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_NPU_BO_CREATE, struct drm_npu_bo_create)
+#define DRM_IOCTL_NPU_BO_INFO \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_NPU_BO_INFO, struct drm_npu_bo_info)
 
 /*
  * GET_PARAM의 param 값. admin GET_PARAM(NPU_PARAM_*)과 번호가 다르다.
@@ -44,6 +50,42 @@ struct drm_npu_param {
 	__u32 param;
 	__u32 pad;
 	__u64 value;
+};
+
+/*
+ * BO 종류. HOST는 게스트 RAM(shmem)에 있어 mmap으로 읽고 쓰고, 장치는 job의 DMA 명령으로
+ * 옮긴다. DEVICE는 장치 메모리(BAR2)의 한 구역으로, 아직 지원하지 않는다(-EOPNOTSUPP).
+ */
+#define DRM_NPU_BO_HOST			0
+#define DRM_NPU_BO_DEVICE		1
+
+/**
+ * struct drm_npu_bo_create - DRM_IOCTL_NPU_BO_CREATE의 인자
+ * @size: [in] 바이트. 0이면 -EINVAL. 페이지 단위로 올려 할당한다(실제 크기는 BO_INFO로)
+ * @type: [in] DRM_NPU_BO_*
+ * @handle: [out] 이 fd에서 쓰는 BO 번호. 닫을 때는 DRM_IOCTL_GEM_CLOSE
+ *
+ * DMA 주소나 장치 메모리 오프셋은 돌려주지 않는다. 장치에 넘길 때는 handle과
+ * BO 안의 오프셋으로 가리키고, 드라이버가 검증해서 번역한다 (DESIGN.md 원칙 1).
+ */
+struct drm_npu_bo_create {
+	__u64 size;
+	__u32 type;
+	__u32 handle;
+};
+
+/**
+ * struct drm_npu_bo_info - DRM_IOCTL_NPU_BO_INFO의 인자
+ * @handle: [in] BO_CREATE가 준 handle. 없으면 -ENOENT
+ * @type: [out] DRM_NPU_BO_*
+ * @size: [out] 할당된 크기, 바이트 (페이지 단위)
+ * @mmap_offset: [out] 이 fd로 mmap()할 때 offset 인자로 넘기는 값. HOST BO만 의미가 있다
+ */
+struct drm_npu_bo_info {
+	__u32 handle;
+	__u32 type;
+	__u64 size;
+	__u64 mmap_offset;
 };
 
 #if defined(__cplusplus)

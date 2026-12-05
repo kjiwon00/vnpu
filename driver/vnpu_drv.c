@@ -19,6 +19,7 @@
 #include <drm/vnpu_accel.h>
 
 #include "vnpu_drv.h"
+#include "vnpu_gem.h"
 #include "vnpu_ring.h"
 
 
@@ -134,12 +135,15 @@ static int vnpu_get_param_ioctl(struct drm_device *drm, void *data,
  */
 static const struct drm_ioctl_desc vnpu_drm_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(NPU_GET_PARAM, vnpu_get_param_ioctl, 0),
+	DRM_IOCTL_DEF_DRV(NPU_BO_CREATE, vnpu_ioctl_bo_create, 0),
+	DRM_IOCTL_DEF_DRV(NPU_BO_INFO, vnpu_ioctl_bo_info, 0),
 };
 
 DEFINE_DRM_ACCEL_FOPS(vnpu_fops);
 
 static const struct drm_driver vnpu_drm_driver = {
-	.driver_features	= DRIVER_COMPUTE_ACCEL,	/* 단계 3: | DRIVER_GEM */
+	.driver_features	= DRIVER_COMPUTE_ACCEL | DRIVER_GEM,
+	.gem_create_object	= vnpu_gem_create_object,	/* BO를 vnpu_gem_object 크기로 */
 	.fops			= &vnpu_fops,
 	.ioctls			= vnpu_drm_ioctls,
 	.num_ioctls		= ARRAY_SIZE(vnpu_drm_ioctls),
