@@ -19,6 +19,7 @@
 #include <drm/vnpu_accel.h>
 
 #include "vnpu_drv.h"
+#include "vnpu_ring.h"
 
 
 int vnpu_hw_check_id(struct vnpu_dev *vdev)

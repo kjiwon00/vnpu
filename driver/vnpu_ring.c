@@ -18,6 +18,7 @@
 #include <linux/interrupt.h>
 
 #include "vnpu_drv.h"
+#include "vnpu_ring.h"
 
 #define SQ_SIZE(q)	((size_t)(q)->q_depth * sizeof(struct npu_sqe))
 #define CQ_SIZE(q)	((size_t)(q)->q_depth * sizeof(struct npu_cqe))

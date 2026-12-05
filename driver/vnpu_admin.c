@@ -7,6 +7,7 @@
 #include <drm/drm_print.h>
 
 #include "vnpu_drv.h"
+#include "vnpu_ring.h"
 
 #define VNPU_ADMIN_DEPTH	16	/* admin은 한 번에 하나라 작아도 된다 */
 #define VNPU_ADMIN_TIMEOUT_MS	2000	/* FW_LOAD(최대 1MiB CRC)까지 넉넉하게 */
