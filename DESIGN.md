@@ -404,7 +404,12 @@ CQE의 `status`는 `(코드 << 1) | phase`다.
 | `DRM_IOCTL_NPU_BO_WAIT` | handle, timeout → 그 BO를 쓰는 job이 모두 끝날 때까지 대기 | 4 |
 
 - **HOST BO**는 shmem 메모리, **DEVICE BO**는 장치 메모리(BAR2)의 한 구역이다.
-  둘 다 `mmap()`으로 사용자 공간에 매핑할 수 있다.
+  둘 다 `mmap()`으로 사용자 공간에 매핑할 수 있다. 3단계는 HOST BO만 구현했고 DEVICE는 `-EOPNOTSUPP`이다.
+- **BO_CREATE / BO_INFO** (`include/uapi/drm/vnpu_accel.h`):
+  `struct drm_npu_bo_create { __u64 size; __u32 type; __u32 handle; }`,
+  `struct drm_npu_bo_info { __u32 handle; __u32 type; __u64 size; __u64 mmap_offset; }`.
+  type은 0 = HOST, 1 = DEVICE. size는 페이지 단위로 올려 할당하고, 0이거나 드라이버 상한(256MiB)을 넘으면
+  -EINVAL. 없는 handle은 -ENOENT. 응답에 DMA 주소나 장치 메모리 오프셋은 없다(원칙 1).
 - **SUBMIT의 명령**은 8.2절과 같은 종류지만 주소 대신 `(BO handle, BO 안의 오프셋)`을 쓴다.
   드라이버가 범위를 검증하고, DEVICE BO는 장치 메모리 오프셋으로, HOST BO는 SG 목록으로 바꿔
   job 버퍼를 만든다.
@@ -421,6 +426,6 @@ CQE의 `status`는 `(코드 << 1) | phase`다.
 
 | 항목 | 단계 |
 |---|---|
-| uapi 구조체의 필드 배치 (GET_PARAM은 11절에서 정함) | 3 ~ 4 |
+| uapi 구조체의 필드 배치 (GET_PARAM, BO_CREATE, BO_INFO는 11절에서 정함) | 4 |
 | job 실패(상태 코드, 실패한 명령 번호)를 사용자 공간에 돌려주는 방법 | 4 |
 | 어느 파일의 job을 어느 큐로 보낼지 | 4 |

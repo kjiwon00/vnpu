@@ -21,7 +21,7 @@ QEMU에 PCIe NPU 장치를 직접 설계·구현하고, 그 장치를 위한 Lin
 | 0 | 설계 문서: 레지스터 맵, 큐/job 형식, 상태 머신, ioctl 목록 ([DESIGN.md](DESIGN.md)) | 완료 |
 | 1 | QEMU 장치: PCIe + FLR, CTRL/CSTS, 장치 메모리 BAR, SQ/CQ, MSI-X, 펌웨어 검증, 연산 엔진, 장애 주입 | 완료 (qtest 59개 통과) |
 | 2 | 드라이버: accel 등록, 컨트롤러 리셋 handshake, admin 큐, 펌웨어 로딩, `GET_PARAM` | 완료 |
-| 3 | GEM BO (호스트 shmem / 장치 메모리) + mmap | 예정 |
+| 3 | job 큐 생성, GEM BO(호스트 shmem) + mmap. 장치 메모리 BO는 이후로 미룸 | 완료 |
 | 4 | `drm_sched` 기반 job 제출, GEMM/ReLU/DMA, MNIST 데모 | 예정 |
 | 5 | `dma_fence` / `drm_syncobj` 비동기 제출, 벤치마크 | 예정 |
 | 6 | job timeout → 리셋 복구, 장애 주입 테스트, unbind 안전성 (KASAN/lockdep) | 예정 |
@@ -41,7 +41,19 @@ QEMU에 PCIe NPU 장치를 직접 설계·구현하고, 그 장치를 위한 Lin
 - uapi 헤더(`include/uapi/drm/vnpu_accel.h`)와 `DRM_IOCTL_NPU_GET_PARAM`: 장치 버전, 펌웨어 버전,
   job 큐 수, 장치 메모리 크기. probe에서 알아 둔 값을 돌려주고, 장치가 뽑힌 뒤에는 `-ENODEV`
 
-**다음 (3단계):** GEM BO(HOST: shmem, DEVICE: 장치 메모리 구역), `BO_CREATE` / `BO_INFO`, mmap.
+**3단계에서 된 것:** job 큐가 장치에 만들어지고, 사용자 공간이 BO를 만들어 mmap으로 읽고 쓸 수 있습니다.
+
+- job 큐(qid 1 ~ CAP.NQ): ring과 IRQ는 EN=1 전에 할당하고(`vnpu_queues_alloc`), 펌웨어가 READY가 된 뒤
+  admin `CREATE_CQ`(인터럽트 사용) → `CREATE_SQ`로 장치에 알린다(`vnpu_queues_create`).
+  복구 때 다시 부를 수 있도록 할당과 생성을 나눴다. 아직 job은 보내지 않는다.
+- `DRIVER_GEM` + shmem 헬퍼로 HOST BO. `BO_CREATE`(크기 1 ~ 256MiB, 종류 검증) → handle,
+  `BO_INFO` → 종류, 크기, mmap offset. 삭제는 DRM 코어의 `GEM_CLOSE`.
+  DMA 주소는 사용자에게 돌려주지 않는다. DEVICE BO는 아직 `-EOPNOTSUPP`
+- 드라이버 헤더를 부분별로 나눔(`vnpu_ring.h`, `vnpu_admin.h`, `vnpu_fw.h`, `vnpu_gem.h`)
+- 게스트 시험 `tests/get_param.c`, `tests/bo.c`
+
+**다음 (4단계):** `drm_sched`로 job 제출(`SUBMIT`: handle과 오프셋 → 검증 → job 버퍼),
+완료 IRQ에서 fence signal, `BO_WAIT`. 게스트 커널에 `CONFIG_DRM_SCHED`를 켜야 한다.
 
 ## 설계에서 신경 쓴 점
 
