@@ -28,20 +28,6 @@ int vnpu_irq_init(struct vnpu_dev *vdev)
     return 0;
 }
 
-static int vnpu_irq_request(struct vnpu_dev *vdev, struct vnpu_queue *q)
-{
-    struct pci_dev *pdev = to_pci_dev(vdev->drm.dev);
-    const char *name;
-
-    name = devm_kasprintf(vdev->drm.dev, GFP_KERNEL, "%s-q%u",
-                          DRIVER_NAME, q->qid);
-    if (!name)
-        return -ENOMEM;
-
-    return devm_request_irq(vdev->drm.dev, pci_irq_vector(pdev, q->qid),
-                            vnpu_ring_irq, 0, name, q);
-}
-
 static void vnpu_admin_complete(struct vnpu_queue *q, const struct npu_cqe *cqe)
 {
     struct vnpu_admin *admin = &q->vdev->vadmin;
@@ -73,7 +59,87 @@ int vnpu_admin_alloc(struct vnpu_dev *vdev)
         return ret;
     q->complete = vnpu_admin_complete;
 
-    return vnpu_irq_request(vdev, q);
+    return vnpu_ring_request_irq(q);
+}
+
+/* job 큐 깊이. credit_limit(4단계 drm_sched)은 이보다 1 작다. CAP.MQES보다 크면 줄인다 */
+#define VNPU_JOB_QUEUE_DEPTH	64
+
+/*
+ * 3단계의 임시 완료 콜백. 아직 job을 보내지 않으므로 job 큐에 CQE가 오면 안 된다.
+ * 4단계에서 vnpu_job_complete(fence signal)로 바꾼다. IRQ 문맥이다.
+ */
+static void vnpu_job_queue_complete(struct vnpu_queue *q,
+				    const struct npu_cqe *cqe)
+{
+	drm_err_ratelimited(&q->vdev->drm, "q%u: unexpected CQE cid %u\n",
+			    q->qid, le16_to_cpu(cqe->cid));
+}
+
+/*
+ * job 큐(qid 1 ~ max_qid)의 ring 메모리와 IRQ를 준비한다. 장치에는 아직 알리지 않는다.
+ *
+ * probe에서 한 번, EN=0 devres action을 등록하기 **전에** 부른다. ring(dmam)과
+ * IRQ(devm)가 그 action보다 먼저 등록되어야, 해제할 때 EN=0(RDY=0) 뒤에 풀린다
+ * (DESIGN.md 4.4 원칙 2). admin 큐, 펌웨어 버퍼와 같은 규칙이다.
+ */
+int vnpu_queues_alloc(struct vnpu_dev *vdev)
+{
+	u32 mqes = (vdev->cap >> NPU_CAP_MQES_SHIFT) & NPU_CAP_MQES_MASK;
+	u16 depth = min_t(u32, VNPU_JOB_QUEUE_DEPTH, mqes);
+	unsigned int qid;
+	int ret;
+
+	for (qid = 1; qid <= vdev->max_qid; qid++) {
+		struct vnpu_queue *q = &vdev->queues[qid];
+
+		ret = vnpu_ring_alloc(vdev, q, qid, depth);	/* depth < 2면 -EINVAL */
+		if (ret)
+			return ret;
+		q->complete = vnpu_job_queue_complete;
+
+		ret = vnpu_ring_request_irq(q);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+/*
+ * job 큐를 장치에 만든다: 큐마다 CREATE_CQ(IEN=1) → CREATE_SQ (DESIGN.md 6절).
+ *
+ * 펌웨어가 READY여야 한다(vnpu_fw_boot 뒤). 리셋 뒤에는 장치 쪽 큐가 모두 사라지므로
+ * 복구 경로도 vnpu_fw_boot() 다음에 이 함수만 다시 부른다. 그래서 장치에 알리기 직전마다
+ * vnpu_ring_init()으로 인덱스와 phase를 되돌린다.
+ *
+ * 장치에 삭제 명령이 없으므로 중간에 실패해도 되돌리지 않는다. probe가 실패하면
+ * EN=0 action이 장치를 리셋해 이미 만든 큐까지 모두 지운다.
+ */
+int vnpu_queues_create(struct vnpu_dev *vdev)
+{
+	unsigned int qid;
+	int ret;
+
+	for (qid = 1; qid <= vdev->max_qid; qid++) {
+		struct vnpu_queue *q = &vdev->queues[qid];
+
+		vnpu_ring_init(q);
+
+		ret = vnpu_admin_create_cq(vdev, q);	/* 같은 qid의 CQ가 먼저 있어야 한다 */
+		if (ret) {
+			drm_err(&vdev->drm, "CREATE_CQ %u failed: %d\n", qid, ret);
+			return ret;
+		}
+
+		ret = vnpu_admin_create_sq(vdev, q);
+		if (ret) {
+			drm_err(&vdev->drm, "CREATE_SQ %u failed: %d\n", qid, ret);
+			return ret;
+		}
+	}
+
+	return 0;
 }
 
 void vnpu_admin_setup(struct vnpu_dev *vdev)
@@ -204,4 +270,35 @@ int vnpu_admin_fw_load(struct vnpu_dev *vdev, dma_addr_t addr, u32 size,
 
 	*version = le32_to_cpu(cqe.result);
 	return 0;
+}
+
+/* CREATE_CQ: cdw0 = qid, cdw1 = 엔트리 수, cdw2/3 = CQ 주소, cdw4 = NPU_CQ_F_* */
+int vnpu_admin_create_cq(struct vnpu_dev *vdev, struct vnpu_queue *q)
+{
+	struct npu_sqe sqe = {
+		.opcode = NPU_ADMIN_OP_CREATE_CQ,
+		.cdw[0] = cpu_to_le32(q->qid),
+		.cdw[1] = cpu_to_le32(q->q_depth),
+		.cdw[2] = cpu_to_le32(lower_32_bits(q->cq_dma_addr)),
+		.cdw[3] = cpu_to_le32(upper_32_bits(q->cq_dma_addr)),
+		.cdw[4] = cpu_to_le32(NPU_CQ_F_IEN),	/* CQE마다 MSI-X 벡터 qid */
+	};
+	struct npu_cqe cqe;
+
+	return vnpu_admin_cmd(vdev, &sqe, &cqe);
+}
+
+/* CREATE_SQ: cdw0 = qid, cdw1 = 엔트리 수, cdw2/3 = SQ 주소. 완료는 같은 번호의 CQ로 간다 */
+int vnpu_admin_create_sq(struct vnpu_dev *vdev, struct vnpu_queue *q)
+{
+	struct npu_sqe sqe = {
+		.opcode = NPU_ADMIN_OP_CREATE_SQ,
+		.cdw[0] = cpu_to_le32(q->qid),
+		.cdw[1] = cpu_to_le32(q->q_depth),
+		.cdw[2] = cpu_to_le32(lower_32_bits(q->sq_dma_addr)),
+		.cdw[3] = cpu_to_le32(upper_32_bits(q->sq_dma_addr)),
+	};
+	struct npu_cqe cqe;
+
+	return vnpu_admin_cmd(vdev, &sqe, &cqe);
 }

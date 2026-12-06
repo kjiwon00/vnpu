@@ -31,4 +31,12 @@ int vnpu_admin_get_param(struct vnpu_dev *vdev, u32 param, u64 *val);
 int vnpu_admin_fw_load(struct vnpu_dev *vdev, dma_addr_t addr, u32 size,
 		       u32 *version);
 
+struct vnpu_queue;
+int vnpu_admin_create_cq(struct vnpu_dev *vdev, struct vnpu_queue *q);
+int vnpu_admin_create_sq(struct vnpu_dev *vdev, struct vnpu_queue *q);
+
+/* job 큐 (qid 1 ~ max_qid) */
+int vnpu_queues_alloc(struct vnpu_dev *vdev);	/* probe에서 한 번, EN=0 action 등록 전 */
+int vnpu_queues_create(struct vnpu_dev *vdev);	/* vnpu_fw_boot 뒤, probe와 복구마다 */
+
 #endif /* VNPU_ADMIN_H */

@@ -16,6 +16,7 @@
 
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
+#include <linux/pci.h>
 
 #include "vnpu_drv.h"
 #include "vnpu_ring.h"
@@ -165,11 +166,34 @@ bool vnpu_ring_process_cq(struct vnpu_queue *q)
 
 /*
  * 큐 n의 MSI-X 벡터 n 핸들러. data는 struct vnpu_queue *.
- * 등록 예: pci_request_irq(pdev, qid, vnpu_ring_irq, NULL, q, "vnpu-q%u", qid)
+ * vnpu_ring_request_irq()가 등록한다.
  */
 irqreturn_t vnpu_ring_irq(int irq, void *data)
 {
 	struct vnpu_queue *q = data;
 
 	return vnpu_ring_process_cq(q) ? IRQ_HANDLED : IRQ_NONE;
+}
+
+/*
+ * 큐의 MSI-X 벡터(번호 = qid)에 vnpu_ring_irq를 등록한다. admin 큐와 job 큐가 함께 쓴다.
+ *
+ * vnpu_ring_alloc() 뒤에 부른다(q->vdev, q->qid가 채워져 있어야 한다). qid는
+ * vnpu_irq_init()이 받은 벡터 수 안(qid <= max_qid)이어야 한다.
+ *
+ * devm이라 해제는 driver detach 때 자동이다. devres는 역순으로 풀리므로, 이 IRQ는
+ * 나중에 등록되는 EN=0 action보다 늦게 해제된다: RDY=0이 되어 장치가 더는 CQE를 쓰지
+ * 않은 뒤에 핸들러가 사라진다.
+ */
+int vnpu_ring_request_irq(struct vnpu_queue *q)
+{
+	struct device *dev = q->vdev->drm.dev;
+	const char *name;
+
+	name = devm_kasprintf(dev, GFP_KERNEL, "%s-q%u", DRIVER_NAME, q->qid);
+	if (!name)
+		return -ENOMEM;
+
+	return devm_request_irq(dev, pci_irq_vector(to_pci_dev(dev), q->qid),
+				vnpu_ring_irq, 0, name, q);
 }

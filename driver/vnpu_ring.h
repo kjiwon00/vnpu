@@ -55,5 +55,6 @@ void vnpu_ring_init(struct vnpu_queue *q);
 int vnpu_ring_submit(struct vnpu_queue *q, const struct npu_sqe *sqe);
 bool vnpu_ring_process_cq(struct vnpu_queue *q);
 irqreturn_t vnpu_ring_irq(int irq, void *data);
+int vnpu_ring_request_irq(struct vnpu_queue *q);	/* vnpu_ring_alloc() 뒤, probe에서 */
 
 #endif /* VNPU_RING_H */
