@@ -18,3 +18,7 @@ __pycache__/
 tests/get_param
 tests/bo
 tests/submit
+tests/mnist
+
+# tools/mnist_train.py가 만드는 모델과 시험 데이터
+data/

@@ -22,7 +22,7 @@ QEMU에 PCIe NPU 장치를 직접 설계·구현하고, 그 장치를 위한 Lin
 | 1 | QEMU 장치: PCIe + FLR, CTRL/CSTS, 장치 메모리 BAR, SQ/CQ, MSI-X, 펌웨어 검증, 연산 엔진, 장애 주입 | 완료 (qtest 59개 통과) |
 | 2 | 드라이버: accel 등록, 컨트롤러 리셋 handshake, admin 큐, 펌웨어 로딩, `GET_PARAM` | 완료 |
 | 3 | job 큐 생성, GEM BO(호스트 shmem) + mmap. 장치 메모리 BO는 이후로 미룸 | 완료 |
-| 4 | `drm_sched` 기반 job 제출, GEMM/ReLU/DMA, MNIST 데모 | 진행 중 (job 제출 완료, MNIST 데모 남음) |
+| 4 | `drm_sched` 기반 job 제출, GEMM/ReLU/DMA, MNIST 데모 | 완료 (MNIST 정확도 97.78%, CPU 참조와 비트 단위로 같음) |
 | 5 | `dma_fence` / `drm_syncobj` 비동기 제출, 벤치마크 | 예정 |
 | 6 | job timeout → 리셋 복구, 장애 주입 테스트, unbind 안전성 (KASAN/lockdep) | 예정 |
 | 7 | 자동 회귀 테스트, debugfs/tracepoint | 예정 |
@@ -67,8 +67,30 @@ QEMU에 PCIe NPU 장치를 직접 설계·구현하고, 그 장치를 위한 Lin
   `--timeout`(QEMU `-global npu.inject-cqe-drop=1`). job 실행 중 unbind도 KASAN 없이 정리된다.
 - 게스트 커널에 `CONFIG_DRM_SCHED=y`가 필요하다(숨은 심볼이라 `CONFIG_DRM_ACCEL_AMDXDNA=y`로 select).
 
-**다음:** MNIST MLP(784-128-10, INT8) 추론 데모. 호스트에서 학습·양자화한 가중치를 장치 메모리에 한 번
-올리고, 이미지마다 `H2D → GEMM → REQUANT → RELU → GEMM → D2H` job을 보낸다.
+**MNIST 데모:** 사용자 공간 → ioctl → drm_sched → SQ → 장치 → CQ → MSI-X → fence까지 end-to-end로
+INT8 신경망 추론이 돕니다.
+
+- `tools/mnist_train.py`(호스트, numpy): 784-128-10 MLP를 학습하고 대칭 INT8로 양자화한다.
+  은닉층 배율은 REQUANT의 `mult / 2^shift`로 바꾸고, 장치 연산을 정수로 흉내 내 정확도를 미리 계산한다.
+- `tests/mnist.c`(게스트): 가중치를 job 하나로 장치 메모리에 한 번 올리고, 이미지 batch마다
+  `DMA_H2D → GEMM → REQUANT → RELU → GEMM → DMA_D2H` job을 보낸다. 같은 계산을 CPU로 해서 점수(int32)가
+  비트 단위로 같은지 확인한다.
+- 결과: 시험 1만 장 정확도 **97.78%**(float32 97.79%), CPU 참조 구현과 다른 이미지 **0개**.
+- batch를 키우면 job 수가 줄어 처리량이 오른다(2000장 기준). 장치는 지연 모델(job 10µs + MAC당 1ns)로
+  시간을 흉내 내므로 절대 속도보다 경향을 본다.
+
+  | batch | job 수 | 시간 | 장/s |
+  |---|---|---|---|
+  | 1 | 2000 | 0.479 s | 4179 |
+  | 10 | 200 | 0.340 s | 5877 |
+  | 100 | 20 | 0.330 s | 6066 |
+  | 1000 | 2 | 0.309 s | 6465 |
+
+- 같은 BO에 쓰는 job끼리도 장치에서 겹쳐 흐른다. 같은 스케줄러 안의 의존성은 drm_sched가 앞 job의
+  "장치에 들어감"만 기다리고, 큐 하나는 순서대로 실행되기 때문이다(`-trace npu_*`에서 앞 job이 끝나기
+  전에 다음 doorbell이 보인다).
+
+**다음 (5단계 이후):** syncobj 비동기 제출과 실패 상세 전달, DEVICE BO, 여러 큐, 장치 리셋 복구.
 
 ## 설계에서 신경 쓴 점
 
@@ -101,6 +123,8 @@ driver/                  Linux 커널 모듈 (vnpu.ko)
   vnpu_ring.c            SQ/CQ ring: 할당, 제출, CQ 처리, MSI-X 핸들러 (admin/job 큐 공통)
   vnpu_admin.c           MSI-X 벡터, admin 큐 설정, admin 명령(GET_PARAM, FW_LOAD)
   vnpu_fw.c              펌웨어 로딩: request_firmware → DMA 버퍼 → FW_LOAD → READY 확인
+  vnpu_gem.c             GEM shmem BO: BO_CREATE, BO_INFO, BO_WAIT
+  vnpu_job.c             job 제출: SUBMIT 검증·번역, drm_sched, 완료 IRQ, timeout, 취소
 qemu/
   hw/npu/                QEMU 장치 모델
     ctrl.c               PCIe + FLR, BAR0 레지스터, BAR2 장치 메모리, BAR4 MSI-X, EN/RDY/CFS, 리셋
@@ -113,7 +137,11 @@ tests/npu_qtest.py       드라이버 없이 qtest 프로토콜로 장치 계약
 include/uapi/drm/
   vnpu_accel.h           사용자 공간 인터페이스 (ioctl 번호와 구조체). 드라이버와 사용자 공간이 함께 쓴다
 tests/get_param.c        게스트에서 GET_PARAM ioctl 시험
+tests/bo.c               게스트에서 BO_CREATE / BO_INFO / mmap / BO_WAIT 시험
+tests/submit.c           게스트에서 SUBMIT 시험 (왕복, 연산, 실패, 입력 검증, timeout)
+tests/mnist.c            게스트에서 MNIST 추론 데모 (CPU 참조 구현과 비교)
 tools/mkfw.py            펌웨어 이미지 생성기
+tools/mnist_train.py     MNIST MLP 학습과 INT8 양자화 (호스트, numpy) → data/
 scripts/run.sh           게스트 실행 스크립트
 ```
 
@@ -142,7 +170,8 @@ QEMU_BUILD=/path/to/qemu-src/build tests/npu_qtest.py
 
 ### 드라이버
 
-커널에 `CONFIG_DRM_ACCEL=y`가 필요합니다. 디버깅용으로 `CONFIG_KASAN`, `CONFIG_PROVE_LOCKING`을
+커널에 `CONFIG_DRM_ACCEL=y`와 `CONFIG_DRM_SCHED=y`가 필요합니다(`CONFIG_DRM_SCHED`는 숨은 심볼이라
+`CONFIG_DRM_ACCEL_AMDXDNA=y` 등으로 켭니다). 디버깅용으로 `CONFIG_KASAN`, `CONFIG_PROVE_LOCKING`을
 켜고 개발하고 있습니다.
 
 ```sh
@@ -160,11 +189,30 @@ ls /dev/accel/                                # accel0
 /vnpu/tests/get_param                         # GET_PARAM 시험. PASSED가 나와야 한다
 ```
 
-`tests/get_param`은 호스트에서 미리 빌드해 둡니다 (게스트에는 컴파일러가 없어서 정적 링크).
+`tests/*`는 호스트에서 미리 빌드해 둡니다 (게스트에는 컴파일러가 없어서 정적 링크).
 
 ```sh
-gcc -static -Wall -I include/uapi -o tests/get_param tests/get_param.c
+for t in get_param bo submit mnist; do gcc -static -O2 -Wall -I include/uapi -o tests/$t tests/$t.c; done
 ```
+
+### MNIST 데모
+
+호스트에서 한 번 학습합니다(numpy, CPU로 10초 정도). MNIST 원본 `*.gz` 4개를 받아 둔 디렉터리를 줍니다.
+
+```sh
+python3 -m venv ~/venv && ~/venv/bin/pip install numpy
+~/venv/bin/python tools/mnist_train.py --mnist /path/to/mnist --out data
+```
+
+게스트에서:
+
+```sh
+insmod /vnpu/driver/vnpu.ko
+/vnpu/tests/mnist              # 1만 장. -b batch, -n 장 수, -s 그림으로 보여 줄 장 수
+```
+
+timeout 경로는 `scripts/run.sh -global npu.inject-cqe-drop=1`로 띄운 뒤 `/vnpu/tests/submit --timeout`으로
+봅니다.
 
 펌웨어는 레포 최상위의 `npu_fw.bin`을 읽습니다. `run.sh`가 부팅 인자에 `firmware_class.path=/vnpu`를
 넣어 두므로 initramfs에 따로 넣지 않아도 됩니다. 다른 이미지로 실패 경로를 시험하려면
