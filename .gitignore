@@ -17,3 +17,4 @@ __pycache__/
 # 게스트용 시험 프로그램 (tests/*.c를 gcc -static으로 빌드)
 tests/get_param
 tests/bo
+tests/submit

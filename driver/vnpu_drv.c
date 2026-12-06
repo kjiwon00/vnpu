@@ -9,6 +9,7 @@
 #include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/pci.h>
+#include <linux/slab.h>
 
 #include <drm/drm_accel.h>
 #include <drm/drm_drv.h>
@@ -20,6 +21,7 @@
 
 #include "vnpu_drv.h"
 #include "vnpu_gem.h"
+#include "vnpu_job.h"
 #include "vnpu_ring.h"
 
 
@@ -137,12 +139,49 @@ static const struct drm_ioctl_desc vnpu_drm_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(NPU_GET_PARAM, vnpu_get_param_ioctl, 0),
 	DRM_IOCTL_DEF_DRV(NPU_BO_CREATE, vnpu_ioctl_bo_create, 0),
 	DRM_IOCTL_DEF_DRV(NPU_BO_INFO, vnpu_ioctl_bo_info, 0),
+	DRM_IOCTL_DEF_DRV(NPU_SUBMIT, vnpu_ioctl_submit, 0),
+	DRM_IOCTL_DEF_DRV(NPU_BO_WAIT, vnpu_ioctl_bo_wait, 0),
 };
+
+/*
+ * open() 하나마다 drm_file 하나가 생기고 DRM 코어가 이 함수를 부른다.
+ * fd별 상태(스케줄러 entity)를 만들어 file->driver_priv에 단다.
+ */
+static int vnpu_open(struct drm_device *drm, struct drm_file *file)
+{
+	struct vnpu_file_priv *vpriv;
+	int ret;
+
+	vpriv = kzalloc_obj(*vpriv);
+	if (!vpriv)
+		return -ENOMEM;
+	vpriv->vdev = to_vnpu(drm);
+
+	ret = vnpu_job_open(vpriv);
+	if (ret) {
+		kfree(vpriv);
+		return ret;
+	}
+
+	file->driver_priv = vpriv;
+	return 0;
+}
+
+/* 마지막 close 뒤. GEM handle은 DRM 코어가 이 함수 다음에 정리한다 */
+static void vnpu_postclose(struct drm_device *drm, struct drm_file *file)
+{
+	struct vnpu_file_priv *vpriv = file->driver_priv;
+
+	vnpu_job_close(vpriv);
+	kfree(vpriv);
+}
 
 DEFINE_DRM_ACCEL_FOPS(vnpu_fops);
 
 static const struct drm_driver vnpu_drm_driver = {
 	.driver_features	= DRIVER_COMPUTE_ACCEL | DRIVER_GEM,
+	.open			= vnpu_open,
+	.postclose		= vnpu_postclose,
 	.gem_create_object	= vnpu_gem_create_object,	/* BO를 vnpu_gem_object 크기로 */
 	.fops			= &vnpu_fops,
 	.ioctls			= vnpu_drm_ioctls,
@@ -179,6 +218,15 @@ static int vnpu_pci_init(struct vnpu_dev *vdev, struct pci_dev *pdev)
 static void vnpu_hw_disable_action(void *data)
 {
 	vnpu_hw_disable(data);
+}
+
+/*
+ * devres action: 스케줄러 정리. EN=0 action보다 뒤에 등록되므로 먼저 실행된다.
+ * remove에서는 vnpu_remove()의 EN=0 뒤라서, 장치가 버린 job의 fence를 여기서 끝낼 수 있다.
+ */
+static void vnpu_job_fini_action(void *data)
+{
+	vnpu_job_fini(data);
 }
 
 /*
@@ -245,6 +293,13 @@ static int vnpu_dev_init(struct vnpu_dev *vdev, struct pci_dev *pdev)
 		return ret;
 
 	ret = vnpu_queues_create(vdev);		/* CREATE_CQ → CREATE_SQ. 펌웨어 READY여야 한다 */
+	if (ret)
+		return ret;
+
+	ret = vnpu_job_init(vdev);		/* job 큐마다 drm_sched */
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(&pdev->dev, vnpu_job_fini_action, vdev);
 	if (ret)
 		return ret;
 

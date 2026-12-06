@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * BO_CREATE / BO_INFO / mmap / GEM_CLOSE 시험. 게스트에서 실행한다.
+ * BO_CREATE / BO_INFO / mmap / BO_WAIT / GEM_CLOSE 시험. 게스트에서 실행한다.
  *
  *   호스트: gcc -static -Wall -I include/uapi -o tests/bo tests/bo.c
  *   게스트: insmod /vnpu/driver/vnpu.ko && /vnpu/tests/bo
@@ -43,6 +43,13 @@ static int bo_info(int fd, uint32_t handle, struct drm_npu_bo_info *info)
 	memset(info, 0, sizeof(*info));
 	info->handle = handle;
 	return ioctl(fd, DRM_IOCTL_NPU_BO_INFO, info) ? errno : 0;
+}
+
+static int bo_wait(int fd, uint32_t handle, uint32_t pad, int64_t timeout_ns)
+{
+	struct drm_npu_bo_wait args = { .handle = handle, .pad = pad, .timeout_ns = timeout_ns };
+
+	return ioctl(fd, DRM_IOCTL_NPU_BO_WAIT, &args) ? errno : 0;
 }
 
 static int gem_close(int fd, uint32_t handle)
@@ -108,6 +115,11 @@ int main(int argc, char **argv)
 	check(bo_create(fd, 4096, DRM_NPU_BO_DEVICE, &dummy) == EOPNOTSUPP, "DEVICE -> EOPNOTSUPP");
 	check(bo_create(fd, 4096, 77, &dummy) == EINVAL, "unknown type -> EINVAL");
 	check(bo_info(fd, 9999, &info) == ENOENT, "unknown handle -> ENOENT");
+
+	/* BO_WAIT: job이 없으면 바로 끝난다 (timeout 0 = 기다리지 않고 상태만 본다) */
+	check(!bo_wait(fd, h, 0, 0), "BO_WAIT idle BO");
+	check(bo_wait(fd, h, 1, 0) == EINVAL, "BO_WAIT pad != 0 -> EINVAL");
+	check(bo_wait(fd, 9999, 0, 0) == ENOENT, "BO_WAIT unknown handle -> ENOENT");
 
 	/* 닫기: 닫은 handle은 더 이상 찾을 수 없다 */
 	check(!gem_close(fd, h), "GEM_CLOSE");

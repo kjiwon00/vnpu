@@ -7,6 +7,7 @@
 #include <drm/drm_print.h>
 
 #include "vnpu_drv.h"
+#include "vnpu_job.h"
 #include "vnpu_ring.h"
 
 #define VNPU_ADMIN_DEPTH	16	/* admin은 한 번에 하나라 작아도 된다 */
@@ -66,17 +67,6 @@ int vnpu_admin_alloc(struct vnpu_dev *vdev)
 #define VNPU_JOB_QUEUE_DEPTH	64
 
 /*
- * 3단계의 임시 완료 콜백. 아직 job을 보내지 않으므로 job 큐에 CQE가 오면 안 된다.
- * 4단계에서 vnpu_job_complete(fence signal)로 바꾼다. IRQ 문맥이다.
- */
-static void vnpu_job_queue_complete(struct vnpu_queue *q,
-				    const struct npu_cqe *cqe)
-{
-	drm_err_ratelimited(&q->vdev->drm, "q%u: unexpected CQE cid %u\n",
-			    q->qid, le16_to_cpu(cqe->cid));
-}
-
-/*
  * job 큐(qid 1 ~ max_qid)의 ring 메모리와 IRQ를 준비한다. 장치에는 아직 알리지 않는다.
  *
  * probe에서 한 번, EN=0 devres action을 등록하기 **전에** 부른다. ring(dmam)과
@@ -96,7 +86,7 @@ int vnpu_queues_alloc(struct vnpu_dev *vdev)
 		ret = vnpu_ring_alloc(vdev, q, qid, depth);	/* depth < 2면 -EINVAL */
 		if (ret)
 			return ret;
-		q->complete = vnpu_job_queue_complete;
+		q->complete = vnpu_job_complete;	/* IRQ 문맥에서 fence signal */
 
 		ret = vnpu_ring_request_irq(q);
 		if (ret)

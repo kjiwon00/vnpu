@@ -43,6 +43,7 @@ int vnpu_ioctl_bo_create(struct drm_device *dev, void *data,
 			 struct drm_file *file);	/* 크기, 종류 → handle */
 int vnpu_ioctl_bo_info(struct drm_device *dev, void *data,
 		       struct drm_file *file);		/* handle → mmap offset, 크기, 종류 */
-/* BO_WAIT(dma_resv_wait_timeout)은 job과 fence가 생기는 4단계에서 추가한다 */
+int vnpu_ioctl_bo_wait(struct drm_device *dev, void *data,
+		       struct drm_file *file);		/* handle, 절대 시각 → job이 다 끝날 때까지 */
 
 #endif /* VNPU_GEM_H */

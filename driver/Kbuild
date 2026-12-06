@@ -8,4 +8,4 @@ obj-m := vnpu.o
 # uapi 헤더(<drm/vnpu_accel.h>)는 레포의 include/uapi에 있다. 사용자 공간도 같은 파일을 쓴다
 ccflags-y := -I$(src)/../include/uapi
 
-vnpu-y := vnpu_drv.o vnpu_ring.o vnpu_admin.o vnpu_fw.o vnpu_gem.o
+vnpu-y := vnpu_drv.o vnpu_ring.o vnpu_admin.o vnpu_fw.o vnpu_gem.o vnpu_job.o

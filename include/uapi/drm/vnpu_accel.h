@@ -23,6 +23,8 @@ extern "C" {
 #define DRM_NPU_GET_PARAM		0x00
 #define DRM_NPU_BO_CREATE		0x01
 #define DRM_NPU_BO_INFO			0x02
+#define DRM_NPU_SUBMIT			0x03
+#define DRM_NPU_BO_WAIT			0x04
 
 #define DRM_IOCTL_NPU_GET_PARAM \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_NPU_GET_PARAM, struct drm_npu_param)
@@ -30,6 +32,10 @@ extern "C" {
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_NPU_BO_CREATE, struct drm_npu_bo_create)
 #define DRM_IOCTL_NPU_BO_INFO \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_NPU_BO_INFO, struct drm_npu_bo_info)
+#define DRM_IOCTL_NPU_SUBMIT \
+	DRM_IOW(DRM_COMMAND_BASE + DRM_NPU_SUBMIT, struct drm_npu_submit)
+#define DRM_IOCTL_NPU_BO_WAIT \
+	DRM_IOW(DRM_COMMAND_BASE + DRM_NPU_BO_WAIT, struct drm_npu_bo_wait)
 
 /*
  * GET_PARAM의 param 값. admin GET_PARAM(NPU_PARAM_*)과 번호가 다르다.
@@ -86,6 +92,88 @@ struct drm_npu_bo_info {
 	__u32 type;
 	__u64 size;
 	__u64 mmap_offset;
+};
+
+/*
+ * job 명령 (DESIGN.md 8.2절). opcode 값과 GEMM/RELU/REQUANT 인자 배치는 장치 명령과 같다.
+ * 다른 점은 DMA 명령 하나뿐이다: 장치는 SG 구간을 받지만, 사용자는 (BO handle, BO 안의
+ * 오프셋, 길이)를 주고 드라이버가 SG 목록으로 번역한다.
+ *
+ * 장치 메모리 오프셋(dev_off, a_off 등)은 지금은 장치 메모리 안의 바이트 오프셋을 그대로 쓴다.
+ * DEVICE BO가 생기면 (handle, 오프셋)으로 바꿀 수 있다.
+ */
+#define DRM_NPU_CMD_NOP			0x01
+#define DRM_NPU_CMD_DMA_H2D		0x02	/* HOST BO -> 장치 메모리 */
+#define DRM_NPU_CMD_DMA_D2H		0x03	/* 장치 메모리 -> HOST BO */
+#define DRM_NPU_CMD_GEMM		0x10
+#define DRM_NPU_CMD_RELU		0x11
+#define DRM_NPU_CMD_REQUANT		0x12
+
+#define DRM_NPU_GEMM_F_BIAS		(1u << 0)
+#define DRM_NPU_RELU_F_I32		(1u << 0)
+
+/**
+ * struct drm_npu_cmd - job 명령 한 칸 (32바이트). NOP, GEMM, RELU, REQUANT
+ * @opcode: DRM_NPU_CMD_*
+ * @flags: 명령별 DRM_NPU_*_F_*
+ * @arg: 장치 명령의 인자 그대로 (npu_cmd_gemm 등의 opcode, flags 뒤). NOP은 모두 0
+ */
+struct drm_npu_cmd {
+	__u16 opcode;
+	__u16 flags;
+	__u32 arg[7];
+};
+
+/**
+ * struct drm_npu_cmd_dma - DMA_H2D / DMA_D2H 명령 한 칸 (32바이트)
+ * @opcode: DRM_NPU_CMD_DMA_H2D 또는 DRM_NPU_CMD_DMA_D2H
+ * @flags: 0
+ * @handle: HOST BO handle
+ * @bo_offset: BO 안의 시작 바이트
+ * @len: 바이트 수, 1 이상. bo_offset + len <= BO 크기
+ * @dev_off: 장치 메모리 안의 시작 바이트
+ * @rsvd: 0
+ */
+struct drm_npu_cmd_dma {
+	__u16 opcode;
+	__u16 flags;
+	__u32 handle;
+	__u64 bo_offset;
+	__u32 len;
+	__u32 dev_off;
+	__u32 rsvd[2];
+};
+
+/**
+ * struct drm_npu_submit - DRM_IOCTL_NPU_SUBMIT의 인자
+ * @cmds: [in] 32바이트 칸의 배열 포인터. 칸마다 opcode를 보고 drm_npu_cmd 또는
+ *        drm_npu_cmd_dma로 읽는다
+ * @num_cmds: [in] 칸 수, 1 이상
+ * @pad: [in] 0
+ *
+ * job을 큐에 넣고 바로 돌아온다. 끝났는지는 쓰인 BO에 BO_WAIT으로 안다.
+ * job이 실패하면 그 BO_WAIT이 -EIO를 돌려준다.
+ */
+struct drm_npu_submit {
+	__u64 cmds;
+	__u32 num_cmds;
+	__u32 pad;
+};
+
+/**
+ * struct drm_npu_bo_wait - DRM_IOCTL_NPU_BO_WAIT의 인자
+ * @handle: [in] BO handle. 없으면 -ENOENT
+ * @pad: [in] 0
+ * @timeout_ns: [in] 절대 시각(CLOCK_MONOTONIC, ns). 지나면 -ETIMEDOUT.
+ *              0이면 기다리지 않고 지금 상태만 본다
+ *
+ * 그 BO를 읽거나 쓰는 job이 모두 끝날 때까지 기다린다. 절대 시각이라 시그널로 끊겨
+ * 다시 불려도 기다리는 시간이 늘어나지 않는다 (rocket, ethosu와 같다).
+ */
+struct drm_npu_bo_wait {
+	__u32 handle;
+	__u32 pad;
+	__s64 timeout_ns;
 };
 
 #if defined(__cplusplus)

@@ -7,8 +7,10 @@
  *   vnpu_ring.h   struct vnpu_queue, SQ/CQ ring
  *   vnpu_admin.h  struct vnpu_admin, admin 명령, IRQ 벡터
  *   vnpu_fw.h     struct vnpu_fw, 펌웨어 로딩
+ *   vnpu_job.h    struct vnpu_job_queue, vnpu_file_priv, vnpu_job (drm_sched)
  * vnpu_dev가 값으로 품는 구조체(vnpu_fw, vnpu_admin)의 헤더만 여기서 include한다.
- * vnpu_queue는 포인터로만 들고 있으므로, 필드를 쓰는 .c가 vnpu_ring.h를 직접 include한다.
+ * vnpu_queue, vnpu_job_queue는 포인터로만 들고 있으므로, 필드를 쓰는 .c가
+ * 각자의 헤더(vnpu_ring.h, vnpu_job.h)를 직접 include한다.
  */
 #ifndef VNPU_DRV_H
 #define VNPU_DRV_H
@@ -27,6 +29,7 @@
 /* CSTS 전환을 기다리는 최대 시간 (DESIGN.md 4.1: 양쪽 전환 모두 timeout을 둔다) */
 #define VNPU_CSTS_TIMEOUT_MS	1000
 
+struct vnpu_job_queue;
 struct vnpu_queue;
 
 struct vnpu_dev {
@@ -45,6 +48,9 @@ struct vnpu_dev {
 	struct vnpu_queue *queues;
 	unsigned int max_qid;
 	unsigned int queue_count;
+	/* job_queues[i]는 queues[i + 1]의 스케줄러 (vnpu_job.h). vnpu_job_init이 만든다 */
+	struct vnpu_job_queue *job_queues;
+	unsigned int job_queue_count;	/* min(VNPU_JOB_QUEUES, max_qid) */
 };
 
 static inline struct vnpu_dev *to_vnpu(struct drm_device *drm)
