@@ -22,7 +22,7 @@ QEMU에 PCIe NPU 장치를 직접 설계·구현하고, 그 장치를 위한 Lin
 | 1 | QEMU 장치: PCIe + FLR, CTRL/CSTS, 장치 메모리 BAR, SQ/CQ, MSI-X, 펌웨어 검증, 연산 엔진, 장애 주입 | 완료 (qtest 59개 통과) |
 | 2 | 드라이버: accel 등록, 컨트롤러 리셋 handshake, admin 큐, 펌웨어 로딩, `GET_PARAM` | 완료 |
 | 3 | job 큐 생성, GEM BO(호스트 shmem) + mmap. 장치 메모리 BO는 이후로 미룸 | 완료 |
-| 4 | `drm_sched` 기반 job 제출, GEMM/ReLU/DMA, MNIST 데모 | 예정 |
+| 4 | `drm_sched` 기반 job 제출, GEMM/ReLU/DMA, MNIST 데모 | 진행 중 (job 제출 완료, MNIST 데모 남음) |
 | 5 | `dma_fence` / `drm_syncobj` 비동기 제출, 벤치마크 | 예정 |
 | 6 | job timeout → 리셋 복구, 장애 주입 테스트, unbind 안전성 (KASAN/lockdep) | 예정 |
 | 7 | 자동 회귀 테스트, debugfs/tracepoint | 예정 |
@@ -52,8 +52,23 @@ QEMU에 PCIe NPU 장치를 직접 설계·구현하고, 그 장치를 위한 Lin
 - 드라이버 헤더를 부분별로 나눔(`vnpu_ring.h`, `vnpu_admin.h`, `vnpu_fw.h`, `vnpu_gem.h`)
 - 게스트 시험 `tests/get_param.c`, `tests/bo.c`
 
-**다음 (4단계):** `drm_sched`로 job 제출(`SUBMIT`: handle과 오프셋 → 검증 → job 버퍼),
-완료 IRQ에서 fence signal, `BO_WAIT`. 게스트 커널에 `CONFIG_DRM_SCHED`를 켜야 한다.
+**4단계에서 된 것:** 사용자 공간이 명령 묶음(job)을 제출하면 장치가 실행하고, 완료를 기다릴 수 있습니다.
+
+- `SUBMIT`: 사용자 명령(32바이트 칸)을 검증하고, DMA 명령의 `(BO handle, 오프셋, 길이)`를 shmem SG 조각으로
+  번역해 job 버퍼를 만든다. GEMM/RELU/REQUANT 인자는 장치가 실행 전에 검증하므로 그대로 넘긴다.
+- `drm_sched`: fd마다 entity 하나, job 큐마다 스케줄러 하나. BO의 `dma_resv`로 암시적 의존성을 걸고,
+  job의 finished fence를 BO에 단다. 완료 IRQ가 cid로 job을 찾아 hw fence를 signal한다.
+- `BO_WAIT`: BO를 쓰는 job이 모두 끝날 때까지 기다린다(절대 시각 timeout). job이 실패했으면 `-EIO`.
+- 실패 경로: 장치가 거부한 job은 `-EIO`, 5초 안에 끝나지 않은 job(CQE 유실)은 그 job만 `-ETIMEDOUT`으로
+  끝내고 큐는 계속 쓴다. remove 때 장치가 버린 job은 `-ECANCELED`. 장치 리셋 복구는 6단계.
+- job 큐는 하나(q1)만 쓴다. 큐끼리는 동시에 실행되고 장치 메모리를 나누지 않아서, 여러 큐를 쓰려면
+  job 사이의 의존성 관리가 먼저 필요하다.
+- 시험 `tests/submit.c`: 왕복, RELU, GEMM+bias, 실패 → `-EIO`, 입력 검증, job 100개, close 중 job,
+  `--timeout`(QEMU `-global npu.inject-cqe-drop=1`). job 실행 중 unbind도 KASAN 없이 정리된다.
+- 게스트 커널에 `CONFIG_DRM_SCHED=y`가 필요하다(숨은 심볼이라 `CONFIG_DRM_ACCEL_AMDXDNA=y`로 select).
+
+**다음:** MNIST MLP(784-128-10, INT8) 추론 데모. 호스트에서 학습·양자화한 가중치를 장치 메모리에 한 번
+올리고, 이미지마다 `H2D → GEMM → REQUANT → RELU → GEMM → D2H` job을 보낸다.
 
 ## 설계에서 신경 쓴 점
 

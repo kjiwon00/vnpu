@@ -413,7 +413,17 @@ CQE의 `status`는 `(코드 << 1) | phase`다.
 - **SUBMIT의 명령**은 8.2절과 같은 종류지만 주소 대신 `(BO handle, BO 안의 오프셋)`을 쓴다.
   드라이버가 범위를 검증하고, DEVICE BO는 장치 메모리 오프셋으로, HOST BO는 SG 목록으로 바꿔
   job 버퍼를 만든다.
+- **SUBMIT** (`include/uapi/drm/vnpu_accel.h`): `struct drm_npu_submit { __u64 cmds; __u32 num_cmds; __u32 pad; }`.
+  cmds는 32바이트 칸의 배열이다. 칸은 opcode에 따라 둘 중 하나로 읽는다.
+  `struct drm_npu_cmd { __u16 opcode; __u16 flags; __u32 arg[7]; }`는 NOP, GEMM, RELU, REQUANT로 인자 배치가
+  8.2절 장치 명령과 같다. `struct drm_npu_cmd_dma { __u16 opcode; __u16 flags; __u32 handle; __u64 bo_offset;
+  __u32 len; __u32 dev_off; __u32 rsvd[2]; }`는 DMA_H2D / DMA_D2H다.
+  장치 메모리 오프셋은 DEVICE BO가 생길 때까지 바이트 오프셋 그대로 받는다.
+  드라이버가 거부하면(모르는 opcode, 0이 아닌 예약 필드, len 0, BO 범위 밖) -EINVAL, 없는 handle은 -ENOENT,
+  job 버퍼가 64KiB를 넘으면 -E2BIG. 성공하면 job을 큐에 넣고 바로 돌아온다.
 - **BO_WAIT**는 BO의 `dma_resv`에 달린 fence를 기다린다. ivpu, ethosu, rocket과 같은 방식이다.
+  `struct drm_npu_bo_wait { __u32 handle; __u32 pad; __s64 timeout_ns; }`. timeout_ns는 CLOCK_MONOTONIC
+  절대 시각이고, 지나면 -ETIMEDOUT. 기다린 job 중 실패한 것이 있으면 -EIO(장치 거부, timeout, 취소 모두).
 - **GET_PARAM** (`include/uapi/drm/vnpu_accel.h`): `struct drm_npu_param { __u32 param; __u32 pad; __u64 value; }`.
   param은 0 = DEVICE_VERSION, 1 = FW_VERSION, 2 = NUM_QUEUES(job 큐 수), 3 = DEVMEM_SIZE(바이트).
   admin GET_PARAM과 번호가 다르다. 드라이버가 probe에서 알아 둔 값을 돌려주고 장치에 명령을 보내지 않는다.
@@ -426,6 +436,6 @@ CQE의 `status`는 `(코드 << 1) | phase`다.
 
 | 항목 | 단계 |
 |---|---|
-| uapi 구조체의 필드 배치 (GET_PARAM, BO_CREATE, BO_INFO는 11절에서 정함) | 4 |
-| job 실패(상태 코드, 실패한 명령 번호)를 사용자 공간에 돌려주는 방법 | 4 |
-| 어느 파일의 job을 어느 큐로 보낼지 | 4 |
+| job 실패의 자세한 내용(상태 코드, 실패한 명령 번호)을 사용자 공간에 돌려주는 방법. 지금은 BO_WAIT의 -EIO뿐 | 5 |
+| job을 여러 큐로 나눠 보내기. 지금은 큐 하나(q1)만 쓴다 | 5 |
+| DEVICE BO(장치 메모리 할당기). 지금은 장치 메모리 오프셋을 그대로 받는다 | 5 |
