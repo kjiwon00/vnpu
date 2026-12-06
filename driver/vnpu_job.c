@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * vnpu: job 제출 (DESIGN.md 8절, 11절). 4단계.
+ * vnpu: job 제출 (DESIGN.md 8절, 11절). 4단계, syncobj는 5단계.
  *
  * 흐름:
- *   SUBMIT ioctl       사용자 명령 검증·번역 → job 버퍼 → drm_sched_job_init/arm
+ *   SUBMIT ioctl       사용자 명령 검증·번역 → job 버퍼 → drm_sched_job_init
+ *                      → in syncobj의 fence를 의존성으로 → arm
  *                      → BO resv에 finished fence → drm_sched_entity_push_job
+ *                      → out syncobj에 finished fence
  *   run_job            (스케줄러 워크큐) hw fence 초기화, cid, inflight[cid], SUBMIT_JOB SQE
  *   vnpu_job_complete  (IRQ) cid → job, 실패면 fence error, signal
  *   free_job           drm_sched_job_cleanup, job 참조 해제
@@ -28,6 +30,7 @@
 #include <drm/drm_gem_shmem_helper.h>
 #include <drm/drm_managed.h>
 #include <drm/drm_print.h>
+#include <drm/drm_syncobj.h>
 #include <drm/gpu_scheduler.h>
 
 #include <drm/vnpu_accel.h>
@@ -627,19 +630,40 @@ out:
 	return ret;
 }
 
+/* in_syncs의 syncobj마다 지금 들어 있는 fence를 job의 의존성으로 건다 */
+static int vnpu_job_add_in_syncs(struct vnpu_job *job, struct drm_file *file,
+				 const struct drm_npu_submit *args)
+{
+	u32 __user *handles = u64_to_user_ptr(args->in_syncs);
+	u32 i, handle;
+	int ret;
+
+	for (i = 0; i < args->in_sync_count; i++) {
+		if (get_user(handle, handles + i))
+			return -EFAULT;
+		/* 없는 handle은 -ENOENT, fence가 없는 syncobj는 -EINVAL */
+		ret = drm_sched_job_add_syncobj_dependency(&job->base, file, handle, 0);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
 /*
  * DRM_IOCTL_NPU_SUBMIT (프로세스 문맥). 실패할 수 있는 일(복사, 검증, 할당, 잠금)은 모두
- * 여기서 끝낸다. 성공하면 job은 큐에 들어갔을 뿐이고, 끝났는지는 BO_WAIT으로 안다.
+ * 여기서 끝낸다. 성공하면 job은 큐에 들어갔을 뿐이고, 끝났는지는 out syncobj나 BO_WAIT으로 안다.
  */
 int vnpu_ioctl_submit(struct drm_device *dev, void *data, struct drm_file *file)
 {
 	struct vnpu_file_priv *vpriv = file->driver_priv;
 	struct drm_npu_submit *args = data;
+	struct drm_syncobj *out_sync = NULL;
 	union vnpu_user_cmd *ucmds;
 	struct vnpu_job *job;
 	int ret, idx;
 
-	if (args->pad || !args->num_cmds || args->num_cmds > VNPU_JOB_MAX_CMDS)
+	if (args->pad || !args->num_cmds || args->num_cmds > VNPU_JOB_MAX_CMDS ||
+	    args->in_sync_count > DRM_NPU_MAX_IN_SYNCS)
 		return -EINVAL;
 
 	ucmds = kvmalloc_array(args->num_cmds, sizeof(*ucmds), GFP_KERNEL);
@@ -676,11 +700,22 @@ int vnpu_ioctl_submit(struct drm_device *dev, void *data, struct drm_file *file)
 	if (ret)
 		goto out_put;
 
-	ret = vnpu_job_build(job, file, ucmds, args->num_cmds);
+	ret = vnpu_job_add_in_syncs(job, file, args);
+	if (!ret && args->out_sync) {
+		out_sync = drm_syncobj_find(file, args->out_sync);
+		if (!out_sync)
+			ret = -ENOENT;
+	}
+	if (!ret)
+		ret = vnpu_job_build(job, file, ucmds, args->num_cmds);
 	if (!ret)
 		ret = vnpu_job_push(job);
 	if (ret)
-		drm_sched_job_cleanup(&job->base);
+		drm_sched_job_cleanup(&job->base);	/* 건 의존성 fence도 놓는다 */
+	else if (out_sync)
+		drm_syncobj_replace_fence(out_sync, job->finished_fence);
+	if (out_sync)
+		drm_syncobj_put(out_sync);
 
 out_put:
 	vnpu_job_put(job);

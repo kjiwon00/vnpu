@@ -400,7 +400,7 @@ CQE의 `status`는 `(코드 << 1) | phase`다.
 | `DRM_IOCTL_NPU_GET_PARAM` | param → 값(u64). 장치 버전, 펌웨어 버전, 큐 수, 장치 메모리 크기 | 2 |
 | `DRM_IOCTL_NPU_BO_CREATE` | 크기, 종류(HOST 또는 DEVICE) → handle | 3 |
 | `DRM_IOCTL_NPU_BO_INFO` | handle → mmap offset, 크기, 종류 | 3 |
-| `DRM_IOCTL_NPU_SUBMIT` | 명령 배열(포인터, 개수) → 없음. 5단계에서 out syncobj handle 추가 | 4 |
+| `DRM_IOCTL_NPU_SUBMIT` | 명령 배열(포인터, 개수), in syncobj 배열, out syncobj → 없음 | 4, syncobj는 5 |
 | `DRM_IOCTL_NPU_BO_WAIT` | handle, timeout → 그 BO를 쓰는 job이 모두 끝날 때까지 대기 | 4 |
 
 - **HOST BO**는 shmem 메모리, **DEVICE BO**는 장치 메모리(BAR2)의 한 구역이다.
@@ -421,6 +421,14 @@ CQE의 `status`는 `(코드 << 1) | phase`다.
   장치 메모리 오프셋은 DEVICE BO가 생길 때까지 바이트 오프셋 그대로 받는다.
   드라이버가 거부하면(모르는 opcode, 0이 아닌 예약 필드, len 0, BO 범위 밖) -EINVAL, 없는 handle은 -ENOENT,
   job 버퍼가 64KiB를 넘으면 -E2BIG. 성공하면 job을 큐에 넣고 바로 돌아온다.
+- **SUBMIT의 syncobj** (5단계): 구조체 뒤에 `__u64 in_syncs; __u32 in_sync_count; __u32 out_sync;`를 붙였다
+  (32바이트). 4단계의 16바이트 인자로 불러도 DRM 코어가 뒤를 0으로 채우므로 그대로 동작한다.
+  in_syncs는 syncobj handle(u32) 배열이고 최대 `DRM_NPU_MAX_IN_SYNCS`(64)개다. 각 syncobj에 지금 들어 있는
+  fence가 job의 의존성이 된다(`drm_sched_job_add_syncobj_dependency`). out_sync가 0이 아니면 push 뒤에
+  그 syncobj의 fence를 job의 finished fence로 바꾼다(`drm_syncobj_replace_fence`).
+  없는 handle은 -ENOENT, fence가 없는 in syncobj는 -EINVAL, 개수 초과는 -EINVAL.
+  앞 job이 실패해도 의존하는 job은 실행된다. 실패한 job의 fence에는 에러(-EIO 등)가 남아서
+  sync_file로 꺼내면 `SYNC_IOC_FILE_INFO`의 status가 음수이고, BO_WAIT은 -EIO를 돌려준다.
 - **BO_WAIT**는 BO의 `dma_resv`에 달린 fence를 기다린다. ivpu, ethosu, rocket과 같은 방식이다.
   `struct drm_npu_bo_wait { __u32 handle; __u32 pad; __s64 timeout_ns; }`. timeout_ns는 CLOCK_MONOTONIC
   절대 시각이고, 지나면 -ETIMEDOUT. 기다린 job 중 실패한 것이 있으면 -EIO(장치 거부, timeout, 취소 모두).
@@ -428,7 +436,8 @@ CQE의 `status`는 `(코드 << 1) | phase`다.
   param은 0 = DEVICE_VERSION, 1 = FW_VERSION, 2 = NUM_QUEUES(job 큐 수), 3 = DEVMEM_SIZE(바이트).
   admin GET_PARAM과 번호가 다르다. 드라이버가 probe에서 알아 둔 값을 돌려주고 장치에 명령을 보내지 않는다.
   모르는 param이나 `pad != 0`은 -EINVAL, 장치가 뽑힌 뒤에는 -ENODEV.
-- 그 밖에 DRM 코어 ioctl을 그대로 쓴다: `GEM_CLOSE`, 5단계부터 `SYNCOBJ_CREATE/WAIT/DESTROY`.
+- 그 밖에 DRM 코어 ioctl을 그대로 쓴다: `GEM_CLOSE`, 5단계부터 `SYNCOBJ_CREATE/WAIT/DESTROY/HANDLE_TO_FD/FD_TO_HANDLE`
+  (드라이버가 `DRIVER_SYNCOBJ`를 켠다).
 
 ## 12. 아직 정하지 않은 것
 

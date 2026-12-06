@@ -150,14 +150,31 @@ struct drm_npu_cmd_dma {
  *        drm_npu_cmd_dma로 읽는다
  * @num_cmds: [in] 칸 수, 1 이상
  * @pad: [in] 0
+ * @in_syncs: [in] 기다릴 syncobj handle(__u32)의 배열 포인터. in_sync_count가 0이면 무시
+ * @in_sync_count: [in] in_syncs의 개수, 0 ~ DRM_NPU_MAX_IN_SYNCS
+ * @out_sync: [in] job이 끝나면 signal될 syncobj handle. 0이면 쓰지 않는다
  *
- * job을 큐에 넣고 바로 돌아온다. 끝났는지는 쓰인 BO에 BO_WAIT으로 안다.
- * job이 실패하면 그 BO_WAIT이 -EIO를 돌려준다.
+ * job을 큐에 넣고 바로 돌아온다. 끝났는지는 두 가지로 안다.
+ *   - out_sync: SUBMIT이 그 syncobj의 fence를 이 job의 완료 fence로 바꿔 넣는다.
+ *     DRM_IOCTL_SYNCOBJ_WAIT으로 이 job 하나만 기다릴 수 있다.
+ *   - BO_WAIT: job이 쓰는 BO를 기다린다. job이 실패했으면 -EIO를 돌려준다.
+ *
+ * in_syncs의 syncobj마다 지금 들어 있는 fence가 모두 signal된 뒤에 job이 실행된다
+ * (명시적 의존성). fence가 없는 syncobj는 -EINVAL, 없는 handle은 -ENOENT다.
+ * 앞 job이 실패해도 뒤 job은 실행된다. 실패는 BO_WAIT의 -EIO로 확인한다.
+ *
+ * 4단계의 16바이트 인자(in_syncs 이전)로 부른 프로그램도 그대로 동작한다.
+ * DRM 코어가 모자란 뒤쪽을 0으로 채운다.
  */
+#define DRM_NPU_MAX_IN_SYNCS		64
+
 struct drm_npu_submit {
 	__u64 cmds;
 	__u32 num_cmds;
 	__u32 pad;
+	__u64 in_syncs;
+	__u32 in_sync_count;
+	__u32 out_sync;
 };
 
 /**

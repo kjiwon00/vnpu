@@ -179,7 +179,7 @@ static void vnpu_postclose(struct drm_device *drm, struct drm_file *file)
 DEFINE_DRM_ACCEL_FOPS(vnpu_fops);
 
 static const struct drm_driver vnpu_drm_driver = {
-	.driver_features	= DRIVER_COMPUTE_ACCEL | DRIVER_GEM,
+	.driver_features	= DRIVER_COMPUTE_ACCEL | DRIVER_GEM | DRIVER_SYNCOBJ,
 	.open			= vnpu_open,
 	.postclose		= vnpu_postclose,
 	.gem_create_object	= vnpu_gem_create_object,	/* BO를 vnpu_gem_object 크기로 */

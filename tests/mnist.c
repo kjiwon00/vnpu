@@ -12,7 +12,18 @@
  *        DMA_H2D(이미지) → GEMM(W1, b1) → REQUANT → RELU → GEMM(W2, b2) → DMA_D2H(점수)
  *   3. 같은 계산을 CPU로 해서 점수(int32)가 비트 단위로 같은지 보고, 정확도를 낸다.
  *
- * 옵션: -n 장 수 (기본 전부), -b batch (기본 100), -s 그림으로 보여 줄 장 수 (기본 3)
+ * 실행 방식 (-m)
+ *   all    시험 이미지 BO 전체를 장치에 두고 job을 모두 넣은 뒤 마지막에 한 번 기다린다 (기본)
+ *   sync   batch마다: CPU 전처리 → SUBMIT → 그 job을 기다림(syncobj) → CPU 후처리.
+ *          CPU와 NPU가 번갈아 일한다
+ *   async  batch마다 입력/출력 BO와 syncobj를 따로 두고(-d개, 기본 2) 파이프라인으로 돌린다.
+ *          NPU가 batch j를 계산하는 동안 CPU는 batch j+1을 전처리하고 j-1을 후처리한다
+ *   전처리는 이미지를 입력 BO에 복사하고 -w µs/장 만큼 CPU 일을 흉내 낸다(디코딩, 크기 조정 등).
+ *   후처리는 점수를 꺼내 argmax를 구한다.
+ *
+ * 옵션: -n 장 수 (기본 전부), -b batch (기본 100), -s 그림으로 보여 줄 장 수 (기본 3),
+ *       -m all|sync|async, -w 전처리 µs/장 (기본 0), -d async 깊이 (기본 2),
+ *       -B 벤치마크: sync와 async를 batch, -w를 바꿔 가며 재서 표로 낸다
  * 모두 맞고 CPU 결과와 같으면 0으로 끝난다.
  */
 #include <errno.h>
@@ -61,6 +72,7 @@ struct test_hdr {			/* 16바이트 */
 #define D_B2	0x01b000u
 #define D_X	0x020000u			/* int8  [batch][784] */
 #define MAX_BATCH 1000
+#define MAX_DEPTH 8
 #define D_H32	(D_X + 0x100000u)		/* int32 [batch][128] */
 #define D_H8	(D_H32 + 0x100000u)		/* int8  [batch][128] */
 #define D_Y	(D_H8 + 0x100000u)		/* int32 [batch][10] */
@@ -150,12 +162,37 @@ static void bo_wait(struct bo *bo)
 		die("BO_WAIT");
 }
 
-static void submit(union cmd *cmds, uint32_t n)
+static void submit_out(union cmd *cmds, uint32_t n, uint32_t out_sync)
 {
-	struct drm_npu_submit s = { .cmds = (uintptr_t)cmds, .num_cmds = n };
+	struct drm_npu_submit s = { .cmds = (uintptr_t)cmds, .num_cmds = n, .out_sync = out_sync };
 
 	if (ioctl(fd, DRM_IOCTL_NPU_SUBMIT, &s))
 		die("SUBMIT");
+}
+
+static void submit(union cmd *cmds, uint32_t n)
+{
+	submit_out(cmds, n, 0);
+}
+
+static uint32_t syncobj_new(void)
+{
+	struct drm_syncobj_create c = {};
+
+	if (ioctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &c))
+		die("SYNCOBJ_CREATE");
+	return c.handle;
+}
+
+static void syncobj_wait(uint32_t handle)
+{
+	struct timespec ts;
+	struct drm_syncobj_wait w = { .handles = (uintptr_t)&handle, .count_handles = 1 };
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	w.timeout_nsec = (ts.tv_sec + 120) * 1000000000LL + ts.tv_nsec;
+	if (ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &w))
+		die("SYNCOBJ_WAIT");
 }
 
 static union cmd dma(uint16_t op, struct bo *bo, uint64_t off, uint32_t len, uint32_t dev_off)
@@ -255,36 +292,213 @@ static void show(const int8_t *x, int label, int pred, const int32_t *y)
 	printf("\n\n");
 }
 
+/* ---- 실행 ---- */
+
+static const struct model_hdr *mh;
+static const int8_t *images;		/* 시험 이미지 [N][784] */
+static struct bo test_bo;		/* images가 들어 있는 BO (all 방식의 입력) */
+static uint64_t img_base;		/* test_bo 안에서 images의 시작 */
+static int32_t *out_y;			/* 결과 점수 [N][10] */
+
+/* batch 하나의 job: x(입력 BO의 in_off)에서 m장 → 점수를 출력 BO의 out_off로 */
+static void batch_cmds(union cmd *cmds, struct bo *in, uint64_t in_off, struct bo *out,
+		       uint64_t out_off, uint32_t m)
+{
+	cmds[0] = dma(DRM_NPU_CMD_DMA_H2D, in, in_off, m * IN, D_X);
+	cmds[1] = gemm(D_X, D_W1, D_B1, D_H32, m, IN, HID);
+	memset(&cmds[2], 0, sizeof(cmds[2]));
+	cmds[2].c.opcode = DRM_NPU_CMD_REQUANT;		/* src, dst, count, mult, shift, zp */
+	cmds[2].c.arg[0] = D_H32;
+	cmds[2].c.arg[1] = D_H8;
+	cmds[2].c.arg[2] = m * HID;
+	cmds[2].c.arg[3] = (uint32_t)mh->mult;
+	cmds[2].c.arg[4] = mh->shift;
+	cmds[2].c.arg[5] = (uint32_t)mh->zp;
+	memset(&cmds[3], 0, sizeof(cmds[3]));
+	cmds[3].c.opcode = DRM_NPU_CMD_RELU;		/* int8, 제자리 */
+	cmds[3].c.arg[0] = D_H8;
+	cmds[3].c.arg[1] = D_H8;
+	cmds[3].c.arg[2] = m * HID;
+	cmds[4] = gemm(D_H8, D_W2, D_B2, D_Y, m, HID, OUT);
+	cmds[5] = dma(DRM_NPU_CMD_DMA_D2H, out, out_off, m * OUT * 4, D_Y);
+}
+
+/* all: 입력은 이미 BO에 있고, job을 모두 넣은 뒤 마지막에 한 번 기다린다 */
+static unsigned int run_all(unsigned int count, unsigned int batch)
+{
+	static struct bo logits;
+	union cmd cmds[6];
+	unsigned int b, jobs = 0;
+
+	if (!logits.map)
+		bo_new((uint64_t)count * OUT * 4, &logits);
+	memset(logits.map, 0x55, logits.size);
+	for (b = 0; b < count; b += batch) {
+		uint32_t m = count - b < batch ? count - b : batch;
+
+		batch_cmds(cmds, &test_bo, img_base + (uint64_t)b * IN, &logits,
+			   (uint64_t)b * OUT * 4, m);
+		submit(cmds, 6);
+		jobs++;
+	}
+	bo_wait(&logits);
+	memcpy(out_y, logits.map, (size_t)count * OUT * 4);
+	return jobs;
+}
+
+/* 파이프라인 한 칸: batch 하나의 입력 BO, 출력 BO, 완료 syncobj */
+struct slot {
+	struct bo in, out;
+	uint32_t sync;
+	unsigned int first, m;		/* 담고 있는 batch */
+};
+
+static struct slot slots[MAX_DEPTH];
+
+/* CPU 전처리: 이미지를 입력 BO로 복사하고, 장마다 work_us만큼 CPU 일을 흉내 낸다 */
+static void pre(struct slot *sl, unsigned int first, unsigned int m, unsigned int work_us)
+{
+	double until = now() + m * work_us * 1e-6;
+
+	sl->first = first;
+	sl->m = m;
+	memcpy(sl->in.map, images + (size_t)first * IN, (size_t)m * IN);
+	if (work_us)
+		while (now() < until)
+			;
+}
+
+/* CPU 후처리: job을 기다리고 점수를 꺼낸다 (argmax는 정확도 계산 때 한다) */
+static void post(struct slot *sl)
+{
+	syncobj_wait(sl->sync);
+	memcpy(&out_y[(size_t)sl->first * OUT], sl->out.map, (size_t)sl->m * OUT * 4);
+}
+
+static void go(struct slot *sl)
+{
+	union cmd cmds[6];
+
+	batch_cmds(cmds, &sl->in, 0, &sl->out, 0, sl->m);
+	submit_out(cmds, 6, sl->sync);
+}
+
+/* sync(depth 0)와 async(depth >= 1). 반환값은 job 수 */
+static unsigned int run_stream(unsigned int count, unsigned int batch, unsigned int depth,
+			       unsigned int work_us)
+{
+	unsigned int i, j, b, n = 0, ns = depth ? depth : 1;
+
+	for (i = 0; i < ns; i++)
+		if (!slots[i].in.map) {
+			bo_new(MAX_BATCH * IN, &slots[i].in);
+			bo_new(MAX_BATCH * OUT * 4, &slots[i].out);
+			slots[i].sync = syncobj_new();
+		}
+
+	for (b = 0, j = 0; b < count; b += batch, j++) {
+		uint32_t m = count - b < batch ? count - b : batch;
+		struct slot *sl = &slots[j % ns];
+
+		if (!depth) {				/* sync: 번갈아 */
+			pre(sl, b, m, work_us);
+			go(sl);
+			post(sl);
+			continue;
+		}
+		if (j >= depth)				/* 이 칸의 앞 batch가 끝났는지 */
+			post(sl);
+		pre(sl, b, m, work_us);			/* NPU가 앞 batch들을 도는 동안 */
+		go(sl);
+	}
+	n = j;
+	for (j = n > depth ? n - depth : 0; depth && j < n; j++)	/* 남은 것 */
+		post(&slots[j % ns]);
+	return n;
+}
+
+static double run(const char *mode, unsigned int count, unsigned int batch, unsigned int depth,
+		  unsigned int work_us, unsigned int *jobs)
+{
+	double t0 = now();
+
+	memset(out_y, 0x55, (size_t)count * OUT * 4);
+	if (!strcmp(mode, "all"))
+		*jobs = run_all(count, batch);
+	else if (!strcmp(mode, "sync"))
+		*jobs = run_stream(count, batch, 0, work_us);
+	else
+		*jobs = run_stream(count, batch, depth, work_us);
+	return now() - t0;
+}
+
+/* -B: sync와 async를 나란히 */
+static int bench(unsigned int count, unsigned int depth, const int32_t *ref)
+{
+	static const unsigned int batches[] = { 1, 10, 100 };
+	static const unsigned int works[] = { 0, 100 };
+	unsigned int bi, wi, jobs, bad = 0;
+
+	printf("\n벤치마크: %u장, async 깊이 %u (시간은 장치 지연 모델 기준)\n", count, depth);
+	printf("| batch | 전처리 µs/장 | sync | async | 향상 |\n|---|---|---|---|---|\n");
+	for (wi = 0; wi < sizeof(works) / sizeof(works[0]); wi++)
+		for (bi = 0; bi < sizeof(batches) / sizeof(batches[0]); bi++) {
+			double ts, ta;
+
+			ts = run("sync", count, batches[bi], depth, works[wi], &jobs);
+			bad += memcmp(out_y, ref, (size_t)count * OUT * 4) != 0;
+			ta = run("async", count, batches[bi], depth, works[wi], &jobs);
+			bad += memcmp(out_y, ref, (size_t)count * OUT * 4) != 0;
+			printf("| %u | %u | %.3f s (%.0f 장/s) | %.3f s (%.0f 장/s) | %.2fx |\n",
+			       batches[bi], works[wi], ts, count / ts, ta, count / ta, ts / ta);
+			fflush(stdout);
+		}
+	printf("CPU 참조와 다른 결과를 낸 실행: %u\n%s\n", bad, bad ? "FAILED" : "PASSED");
+	return bad ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
 	const char *dev = "/dev/accel/accel0";
 	const char *model_path = "/vnpu/data/mnist_model.bin";
 	const char *test_path = "/vnpu/data/mnist_test.bin";
-	unsigned int count = 0, batch = 100, nshow = 3;
-	struct bo model, test, logits;
-	const struct model_hdr *mh;
+	const char *mode = "all";
+	unsigned int count = 0, batch = 100, nshow = 3, depth = 2, work_us = 0, do_bench = 0;
+	struct bo model;
 	const struct test_hdr *th;
-	const int8_t *images;
 	const uint8_t *labels;
 	size_t mlen, tlen;
-	union cmd cmds[6];
-	unsigned int i, b, correct = 0, mismatch = 0, jobs = 0;
+	union cmd cmds[4];
+	unsigned int i, correct = 0, mismatch = 0, jobs;
 	double t0, t_npu, t_cpu;
-	int32_t *npu_y, cpu_y[OUT];
+	int32_t *ref_y;
 	int opt;
 
-	while ((opt = getopt(argc, argv, "n:b:s:")) != -1) {
+	while ((opt = getopt(argc, argv, "n:b:s:m:w:d:B")) != -1) {
 		switch (opt) {
 		case 'n': count = atoi(optarg); break;
 		case 'b': batch = atoi(optarg); break;
 		case 's': nshow = atoi(optarg); break;
+		case 'm': mode = optarg; break;
+		case 'w': work_us = atoi(optarg); break;
+		case 'd': depth = atoi(optarg); break;
+		case 'B': do_bench = 1; break;
 		default:
-			fprintf(stderr, "usage: %s [-n 장 수] [-b batch] [-s 보여 줄 장 수]\n", argv[0]);
+			fprintf(stderr, "usage: %s [-n 장 수] [-b batch] [-s 보여 줄 장 수] "
+				"[-m all|sync|async] [-w 전처리 µs/장] [-d async 깊이] [-B]\n", argv[0]);
 			return 2;
 		}
 	}
 	if (!batch || batch > MAX_BATCH) {
 		fprintf(stderr, "batch는 1 ~ %d\n", MAX_BATCH);
+		return 2;
+	}
+	if (!depth || depth > MAX_DEPTH) {
+		fprintf(stderr, "async 깊이는 1 ~ %d\n", MAX_DEPTH);
+		return 2;
+	}
+	if (strcmp(mode, "all") && strcmp(mode, "sync") && strcmp(mode, "async")) {
+		fprintf(stderr, "-m은 all, sync, async 중 하나\n");
 		return 2;
 	}
 
@@ -300,8 +514,8 @@ int main(int argc, char **argv)
 		fprintf(stderr, "mnist: %s: 모델 형식이 다르다\n", model_path);
 		return 2;
 	}
-	bo_from_file(test_path, &test, &tlen);
-	th = test.map;
+	bo_from_file(test_path, &test_bo, &tlen);
+	th = test_bo.map;
 	if (th->magic != TEST_MAGIC || th->dim != IN ||
 	    tlen != sizeof(*th) + (size_t)th->count * (IN + 1)) {
 		fprintf(stderr, "mnist: %s: 시험 데이터 형식이 다르다\n", test_path);
@@ -309,11 +523,16 @@ int main(int argc, char **argv)
 	}
 	if (!count || count > th->count)
 		count = th->count;
+	img_base = sizeof(*th);
 	images = (const int8_t *)(th + 1);
 	labels = (const uint8_t *)(images + (size_t)th->count * IN);
+	out_y = malloc((size_t)count * OUT * 4);
+	ref_y = malloc((size_t)count * OUT * 4);
+	if (!out_y || !ref_y)
+		die("malloc");
 
-	printf("모델 784-%d-10 INT8 (REQUANT mult %d, shift %u), 시험 %u장, batch %u\n",
-	       HID, mh->mult, mh->shift, count, batch);
+	printf("모델 784-%d-10 INT8 (REQUANT mult %d, shift %u), 시험 %u장, batch %u, 방식 %s\n",
+	       HID, mh->mult, mh->shift, count, batch, do_bench ? "벤치마크" : mode);
 
 	t0 = now();
 	cmds[0] = dma(DRM_NPU_CMD_DMA_H2D, &model, F_W1, IN * HID, D_W1);
@@ -324,50 +543,27 @@ int main(int argc, char **argv)
 	bo_wait(&model);
 	printf("가중치를 장치 메모리에 올림: %.1f ms\n", (now() - t0) * 1e3);
 
-	/* 2. batch마다 job 하나 */
-	bo_new((uint64_t)count * OUT * 4, &logits);
-	memset(logits.map, 0x55, logits.size);
+	/* 2. CPU 참조 구현 */
 	t0 = now();
-	for (b = 0; b < count; b += batch) {
-		uint32_t m = count - b < batch ? count - b : batch;
-		uint64_t img_off = sizeof(*th) + (uint64_t)b * IN;
+	for (i = 0; i < count; i++)
+		cpu_infer(mh, model.map, images + (size_t)i * IN, &ref_y[i * OUT]);
+	t_cpu = now() - t0;
 
-		cmds[0] = dma(DRM_NPU_CMD_DMA_H2D, &test, img_off, m * IN, D_X);
-		cmds[1] = gemm(D_X, D_W1, D_B1, D_H32, m, IN, HID);
-		memset(&cmds[2], 0, sizeof(cmds[2]));
-		cmds[2].c.opcode = DRM_NPU_CMD_REQUANT;		/* src, dst, count, mult, shift, zp */
-		cmds[2].c.arg[0] = D_H32;
-		cmds[2].c.arg[1] = D_H8;
-		cmds[2].c.arg[2] = m * HID;
-		cmds[2].c.arg[3] = (uint32_t)mh->mult;
-		cmds[2].c.arg[4] = mh->shift;
-		cmds[2].c.arg[5] = (uint32_t)mh->zp;
-		memset(&cmds[3], 0, sizeof(cmds[3]));
-		cmds[3].c.opcode = DRM_NPU_CMD_RELU;		/* int8, 제자리 */
-		cmds[3].c.arg[0] = D_H8;
-		cmds[3].c.arg[1] = D_H8;
-		cmds[3].c.arg[2] = m * HID;
-		cmds[4] = gemm(D_H8, D_W2, D_B2, D_Y, m, HID, OUT);
-		cmds[5] = dma(DRM_NPU_CMD_DMA_D2H, &logits, (uint64_t)b * OUT * 4, m * OUT * 4, D_Y);
-		submit(cmds, 6);
-		jobs++;
-	}
-	bo_wait(&logits);
-	t_npu = now() - t0;
-	npu_y = logits.map;
+	if (do_bench)
+		return bench(count, depth, ref_y);
 
-	/* 3. CPU로 같은 계산을 해서 비교 */
-	t0 = now();
+	/* 3. NPU */
+	t_npu = run(mode, count, batch, depth, work_us, &jobs);
+
+	/* 4. 비교 */
 	for (i = 0; i < count; i++) {
-		int pred = argmax(&npu_y[i * OUT]);
+		int pred = argmax(&out_y[i * OUT]);
 
-		cpu_infer(mh, model.map, images + (size_t)i * IN, cpu_y);
-		mismatch += memcmp(cpu_y, &npu_y[i * OUT], sizeof(cpu_y)) != 0;
+		mismatch += memcmp(&ref_y[i * OUT], &out_y[i * OUT], OUT * 4) != 0;
 		correct += pred == labels[i];
 		if (i < nshow)
-			show(images + (size_t)i * IN, labels[i], pred, &npu_y[i * OUT]);
+			show(images + (size_t)i * IN, labels[i], pred, &out_y[i * OUT]);
 	}
-	t_cpu = now() - t0;
 
 	printf("NPU: job %u개, %.3f s (%.0f 장/s, 게스트 CPU 참조 구현은 %.3f s)\n",
 	       jobs, t_npu, count / t_npu, t_cpu);

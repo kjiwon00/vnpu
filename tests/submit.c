@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * SUBMIT / BO_WAIT 시험 (4단계). 게스트에서 실행한다.
+ * SUBMIT / BO_WAIT 시험 (4단계)과 syncobj 시험 (5단계). 게스트에서 실행한다.
  *
  *   호스트: gcc -static -Wall -I include/uapi -o tests/submit tests/submit.c
  *   게스트: insmod /vnpu/driver/vnpu.ko && /vnpu/tests/submit
@@ -20,6 +20,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <linux/sync_file.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -108,6 +109,181 @@ static int submit(int fd, union cmd *cmds, uint32_t n)
 	struct drm_npu_submit s = { .cmds = (uintptr_t)cmds, .num_cmds = n };
 
 	return ioctl(fd, DRM_IOCTL_NPU_SUBMIT, &s) ? errno : 0;
+}
+
+/* ---- syncobj (5단계) ---- */
+
+static uint32_t syncobj_new(int fd, uint32_t flags)
+{
+	struct drm_syncobj_create c = { .flags = flags };
+
+	return ioctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &c) ? 0 : c.handle;
+}
+
+/* syncobj 하나를 ms 동안 기다린다. 0, ETIME(시간 초과), EINVAL(fence 없음) 등 */
+static int syncobj_wait(int fd, uint32_t handle, int ms)
+{
+	struct drm_syncobj_wait w = {
+		.handles = (uintptr_t)&handle,
+		.count_handles = 1,
+		.timeout_nsec = abs_timeout(ms),
+	};
+
+	return ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &w) ? errno : 0;
+}
+
+/* syncobj의 fence 상태: 1 signal됨, 0 아직, 음수 job 실패(-errno). sync_file로 꺼내 본다 */
+static int syncobj_status(int fd, uint32_t handle)
+{
+	struct drm_syncobj_handle h = {
+		.handle = handle,
+		.flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE,
+		.fd = -1,
+	};
+	struct sync_file_info info = {};
+	int ret;
+
+	if (ioctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &h))
+		return -1000;
+	ret = ioctl(h.fd, SYNC_IOC_FILE_INFO, &info) ? -1000 : info.status;
+	close(h.fd);
+	return ret;
+}
+
+static int submit_sync(int fd, union cmd *cmds, uint32_t n, uint32_t *in, uint32_t nin,
+		       uint32_t out)
+{
+	struct drm_npu_submit s = {
+		.cmds = (uintptr_t)cmds, .num_cmds = n,
+		.in_syncs = (uintptr_t)in, .in_sync_count = nin, .out_sync = out,
+	};
+
+	return ioctl(fd, DRM_IOCTL_NPU_SUBMIT, &s) ? errno : 0;
+}
+
+/* 4단계의 16바이트 인자. 예전에 빌드한 프로그램이 부르는 모양 */
+struct drm_npu_submit_v1 {
+	__u64 cmds;
+	__u32 num_cmds;
+	__u32 pad;
+};
+#define DRM_IOCTL_NPU_SUBMIT_V1 \
+	DRM_IOW(DRM_COMMAND_BASE + DRM_NPU_SUBMIT, struct drm_npu_submit_v1)
+
+/* 장치에서 약 0.1 s 걸리는 GEMM (512x512x512, MAC 1.3억 개). 장치 메모리 16MiB부터 */
+static union cmd slow_gemm(void)
+{
+	return op7(DRM_NPU_CMD_GEMM, 0, 0x1000000, 0x1040000, 0, 0x1080000, 512, 512, 512);
+}
+
+static void syncobj_tests(int fd, const char *path)
+{
+	uint32_t s1, s2, s3, sig, none, in[DRM_NPU_MAX_IN_SYNCS + 1];
+	struct drm_syncobj_handle h = {};
+	struct bo src, dst, b;
+	union cmd cmds[3];
+	unsigned int i, bad;
+	int fd2, r;
+
+	printf("-- syncobj\n");
+	s1 = syncobj_new(fd, 0);
+	s2 = syncobj_new(fd, 0);
+	s3 = syncobj_new(fd, 0);
+	sig = syncobj_new(fd, DRM_SYNCOBJ_CREATE_SIGNALED);
+	none = syncobj_new(fd, 0);		/* fence를 한 번도 받지 않는 syncobj */
+	check(s1 && s2 && s3 && sig && none, "SYNCOBJ_CREATE (accel 노드에서 syncobj 사용 가능)");
+	check(!bo_new(fd, 4096, &b), "create BO");
+
+	/* 8-1. out_sync: 이 job 하나만 기다린다 */
+	cmds[0] = slow_gemm();
+	check(!submit_sync(fd, cmds, 1, NULL, 0, s1), "SUBMIT slow GEMM, out_sync s1");
+	check(syncobj_wait(fd, s1, 0) == ETIME, "s1 not signaled yet right after SUBMIT");
+	check(!syncobj_wait(fd, s1, 5000), "SYNCOBJ_WAIT s1");
+	check(syncobj_status(fd, s1) == 1, "s1 fence signaled without error");
+
+	/* 8-2. in_syncs: B는 A가 끝난 뒤에. 서로 다른 BO라 암시적 의존성은 없고 syncobj로만 잇는다.
+	 *      B는 다른 fd(다른 entity)에서, syncobj를 fd로 넘겨받아 제출한다 */
+	check(!bo_new(fd, 8192, &src) && !bo_new(fd, 8192, &dst), "create src/dst BOs");
+	for (i = 0; i < 8192; i++)
+		((uint8_t *)src.map)[i] = i * 7 + 3;
+	cmds[0] = slow_gemm();
+	cmds[1] = dma(DRM_NPU_CMD_DMA_H2D, src.handle, 0, 8192, 0x300000);
+	check(!submit_sync(fd, cmds, 2, NULL, 0, s1), "job A: slow GEMM + H2D, out_sync s1");
+	fd2 = open(path, O_RDWR);
+	h.handle = s1;
+	check(fd2 >= 0 && !ioctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &h), "export s1 as fd");
+	h.handle = 0;
+	check(!ioctl(fd2, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &h), "import s1 into second fd");
+	close(h.fd);
+	{
+		struct bo dst2;
+		uint32_t s_b = syncobj_new(fd2, 0);
+
+		check(!bo_new(fd2, 8192, &dst2), "create BO on second fd");
+		cmds[0] = dma(DRM_NPU_CMD_DMA_D2H, dst2.handle, 0, 8192, 0x300000);
+		check(!submit_sync(fd2, cmds, 1, &h.handle, 1, s_b), "job B on second fd, in_sync s1");
+		check(!syncobj_wait(fd2, s_b, 5000), "SYNCOBJ_WAIT job B");
+		check(syncobj_status(fd, s1) == 1, "job A was done before job B finished");
+		check(!memcmp(dst2.map, src.map, 8192), "job B read what job A wrote");
+		munmap(dst2.map, dst2.size);
+	}
+	close(fd2);
+
+	/* 8-3. 같은 fd에서 사슬: A(out s1) → B(in s1, out s2) → C(in s1+s2, out s3) */
+	memset(dst.map, 0, 8192);
+	cmds[0] = dma(DRM_NPU_CMD_DMA_H2D, src.handle, 0, 8192, 0x310000);
+	check(!submit_sync(fd, cmds, 1, NULL, 0, s1), "chain A");
+	cmds[0] = op7(DRM_NPU_CMD_NOP, 0, 0, 0, 0, 0, 0, 0, 0);
+	in[0] = s1;
+	check(!submit_sync(fd, cmds, 1, in, 1, s2), "chain B (in s1)");
+	cmds[0] = dma(DRM_NPU_CMD_DMA_D2H, dst.handle, 0, 8192, 0x310000);
+	in[1] = s2;
+	check(!submit_sync(fd, cmds, 1, in, 2, s3), "chain C (in s1, s2)");
+	check(!syncobj_wait(fd, s3, 5000) && !memcmp(dst.map, src.map, 8192), "chain result");
+
+	/* 8-4. 이미 signal된 syncobj는 기다리지 않는다 */
+	cmds[0] = op7(DRM_NPU_CMD_NOP, 0, 0, 0, 0, 0, 0, 0, 0);
+	in[0] = sig;
+	check(!submit_sync(fd, cmds, 1, in, 1, s1) && !syncobj_wait(fd, s1, 2000),
+	      "in_sync already signaled");
+
+	/* 8-5. 실패한 job: syncobj도 signal된다. fence에 에러가 남는다 */
+	cmds[0] = op7(DRM_NPU_CMD_RELU, 0, 0xfffffff0, 0xfffffff0, 64, 0, 0, 0, 0);
+	cmds[1] = dma(DRM_NPU_CMD_DMA_D2H, b.handle, 0, 64, 0);
+	check(!submit_sync(fd, cmds, 2, NULL, 0, s2), "SUBMIT bad job, out_sync s2");
+	check(!syncobj_wait(fd, s2, 2000), "SYNCOBJ_WAIT returns for failed job");
+	r = syncobj_status(fd, s2);
+	printf("      sync_file status %d\n", r);
+	check(r < 0, "failed job's fence carries an error");
+	check(bo_wait(fd, b.handle, 2000) == EIO, "BO_WAIT -> EIO as before");
+
+	/* 8-6. 4단계의 16바이트 인자도 그대로 된다 */
+	{
+		struct drm_npu_submit_v1 v1 = { .cmds = (uintptr_t)cmds, .num_cmds = 1 };
+
+		cmds[0] = dma(DRM_NPU_CMD_DMA_D2H, b.handle, 0, 64, 0);
+		check(!ioctl(fd, DRM_IOCTL_NPU_SUBMIT_V1, &v1) && !bo_wait(fd, b.handle, 2000),
+		      "old 16-byte SUBMIT still works");
+	}
+
+	/* 8-7. 입력 검증 */
+	cmds[0] = op7(DRM_NPU_CMD_NOP, 0, 0, 0, 0, 0, 0, 0, 0);
+	in[0] = 0xdead;
+	check(submit_sync(fd, cmds, 1, in, 1, 0) == ENOENT, "unknown in_sync -> ENOENT");
+	check(submit_sync(fd, cmds, 1, NULL, 0, 0xdead) == ENOENT, "unknown out_sync -> ENOENT");
+	in[0] = none;
+	check(submit_sync(fd, cmds, 1, in, 1, 0) == EINVAL, "in_sync without fence -> EINVAL");
+	for (i = 0; i <= DRM_NPU_MAX_IN_SYNCS; i++)
+		in[i] = sig;
+	check(!submit_sync(fd, cmds, 1, in, DRM_NPU_MAX_IN_SYNCS, 0), "64 in_syncs OK");
+	check(submit_sync(fd, cmds, 1, in, DRM_NPU_MAX_IN_SYNCS + 1, 0) == EINVAL,
+	      "65 in_syncs -> EINVAL");
+	check(submit_sync(fd, cmds, 1, (uint32_t *)8, 1, 0) == EFAULT, "bad in_syncs pointer -> EFAULT");
+
+	/* 8-8. job 100개를 syncobj 하나로: 마지막 것만 기다리면 앞의 것도 다 끝나 있다 */
+	for (bad = 0, i = 0; i < 100; i++)
+		bad += submit_sync(fd, cmds, 1, NULL, 0, s1) != 0;
+	check(!bad && !syncobj_wait(fd, s1, 5000), "100 jobs, wait only the last");
 }
 
 static int timeout_test(int fd)
@@ -268,6 +444,8 @@ int main(int argc, char **argv)
 		close(fd2);
 		check(1, "close fd with jobs in flight");
 	}
+
+	syncobj_tests(fd, path);
 
 	close(fd);
 	printf("%s\n", failures ? "FAILED" : "PASSED");

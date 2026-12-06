@@ -23,7 +23,7 @@ QEMU에 PCIe NPU 장치를 직접 설계·구현하고, 그 장치를 위한 Lin
 | 2 | 드라이버: accel 등록, 컨트롤러 리셋 handshake, admin 큐, 펌웨어 로딩, `GET_PARAM` | 완료 |
 | 3 | job 큐 생성, GEM BO(호스트 shmem) + mmap. 장치 메모리 BO는 이후로 미룸 | 완료 |
 | 4 | `drm_sched` 기반 job 제출, GEMM/ReLU/DMA, MNIST 데모 | 완료 (MNIST 정확도 97.78%, CPU 참조와 비트 단위로 같음) |
-| 5 | `dma_fence` / `drm_syncobj` 비동기 제출, 벤치마크 | 예정 |
+| 5 | `dma_fence` / `drm_syncobj` 비동기 제출, 벤치마크 | 진행 중 (syncobj 비동기 제출과 벤치마크 완료) |
 | 6 | job timeout → 리셋 복구, 장애 주입 테스트, unbind 안전성 (KASAN/lockdep) | 예정 |
 | 7 | 자동 회귀 테스트, debugfs/tracepoint | 예정 |
 
@@ -90,7 +90,32 @@ INT8 신경망 추론이 돕니다.
   "장치에 들어감"만 기다리고, 큐 하나는 순서대로 실행되기 때문이다(`-trace npu_*`에서 앞 job이 끝나기
   전에 다음 doorbell이 보인다).
 
-**다음 (5단계 이후):** syncobj 비동기 제출과 실패 상세 전달, DEVICE BO, 여러 큐, 장치 리셋 복구.
+**5단계에서 된 것:** job 하나하나를 syncobj로 기다리고 이을 수 있어서, CPU와 NPU가 동시에 일하는
+비동기 제출이 됩니다.
+
+- `SUBMIT`에 `in_syncs`(기다릴 syncobj 배열)와 `out_sync`(끝나면 signal될 syncobj)를 붙였다.
+  드라이버는 `DRIVER_SYNCOBJ`를 켜고, in syncobj의 fence를 drm_sched 의존성으로 걸고,
+  out syncobj에 job의 finished fence를 넣는다. 4단계 프로그램(16바이트 인자)도 그대로 돈다.
+- 시험 `tests/submit.c`의 syncobj 부분: 이 job만 기다리기, 다른 fd로 syncobj를 넘겨 의존성 걸기,
+  사슬(A → B → C), 실패한 job의 fence 에러(sync_file status -EIO), 예전 인자, 입력 검증.
+- `tests/mnist.c -m sync|async`: batch마다 CPU 전처리(이미지 복사 + `-w` µs/장의 일) → SUBMIT → 기다림 →
+  후처리. sync는 번갈아 하고, async는 입력/출력 BO와 syncobj를 2벌 두고 파이프라인으로 돌린다.
+  `-B`가 아래 표를 낸다(2000장, 모든 실행의 점수가 CPU 참조와 비트 단위로 같음).
+
+  | batch | 전처리 µs/장 | sync | async | 향상 |
+  |---|---|---|---|---|
+  | 1 | 0 | 0.950 s (2105 장/s) | 0.637 s (3139 장/s) | 1.49x |
+  | 10 | 0 | 0.393 s (5089 장/s) | 0.330 s (6054 장/s) | 1.19x |
+  | 100 | 0 | 0.317 s (6311 장/s) | 0.307 s (6507 장/s) | 1.03x |
+  | 1 | 100 | 1.200 s (1666 장/s) | 0.824 s (2427 장/s) | 1.46x |
+  | 10 | 100 | 0.588 s (3400 장/s) | 0.361 s (5538 장/s) | 1.63x |
+  | 100 | 100 | 0.520 s (3848 장/s) | 0.330 s (6056 장/s) | 1.57x |
+
+  전처리가 없으면 sync가 잃는 것은 job마다의 왕복(SUBMIT, IRQ, 깨우기) 동안 NPU가 쉬는 시간이라
+  job이 작을수록(batch 1) 차이가 크다. 전처리가 있으면 sync는 CPU 시간 + NPU 시간, async는 둘 중
+  큰 쪽에 가까워진다(batch 100: 0.20 s + 0.31 s ≈ 0.52 s → 0.33 s).
+
+**다음:** 실패 상세 전달, DEVICE BO, 여러 큐(5단계 나머지), 장치 리셋 복구(6단계).
 
 ## 설계에서 신경 쓴 점
 
@@ -209,6 +234,8 @@ python3 -m venv ~/venv && ~/venv/bin/pip install numpy
 ```sh
 insmod /vnpu/driver/vnpu.ko
 /vnpu/tests/mnist              # 1만 장. -b batch, -n 장 수, -s 그림으로 보여 줄 장 수
+/vnpu/tests/mnist -m async -w 100     # syncobj 파이프라인 (-m sync와 비교)
+/vnpu/tests/mnist -n 2000 -B          # sync / async 벤치마크 표
 ```
 
 timeout 경로는 `scripts/run.sh -global npu.inject-cqe-drop=1`로 띄운 뒤 `/vnpu/tests/submit --timeout`으로
