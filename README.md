@@ -220,6 +220,11 @@ timeout 경로는 `scripts/run.sh -global npu.inject-cqe-drop=1`로 띄운 뒤 `
 
 장치 이벤트는 `scripts/run.sh -trace 'npu_*'`, 드라이버가 잘못 쓴 레지스터는 `-d guest_errors`로 봅니다.
 
+`run.sh`는 가상 IOMMU(`intel-iommu`, 부팅 인자 `intel_iommu=on iommu.strict=1`)를 기본으로 켭니다.
+장치의 DMA가 IOMMU 번역을 거치므로 드라이버가 DMA API로 매핑하지 않은 주소에 장치가 접근하면 막히고
+dmesg에 `DMAR` fault가 남습니다. 모든 시험과 MNIST 데모가 켠 상태와 끈 상태(`IOMMU=0 scripts/run.sh`)
+양쪽에서 통과합니다.
+
 ## 참고한 코드
 
 - Linux `drivers/accel/` — ivpu, amdxdna, ethosu, rocket (probe 흐름, 펌웨어 로딩, BO_WAIT 방식)
